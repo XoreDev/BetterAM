@@ -185,6 +185,8 @@ ctest --test-dir build/release --output-on-failure
 
 ---
 
-## License
+## Code Signing, Security & License
 
-MIT License. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Code Signing:** Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (application pending). See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
+- **Security:** See [SECURITY.md](SECURITY.md) for vulnerability reporting and security architecture.
+- **License:** MIT License. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
