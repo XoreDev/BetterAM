@@ -1,0 +1,28 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0.18" y1="0.0" x2="0.82" y2="1.0">
+      <stop offset="0%" stop-color="#FF5C74"/>
+      <stop offset="46%" stop-color="#FA233B"/>
+      <stop offset="100%" stop-color="#D70F2E"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0.5" y1="0.0" x2="0.5" y2="0.58">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+    <filter id="drop" x="-12%" y="-12%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#580010" flood-opacity="0.24"/>
+    </filter>
+  </defs>
+  <!-- Full unclipped Apple Music rounded squircle -->
+  <rect x="24" y="24" width="464" height="464" rx="110" ry="110" fill="url(#bg)"/>
+  <rect x="24" y="24" width="464" height="464" rx="110" ry="110" fill="url(#sheen)"/>
+  <rect x="25.5" y="25.5" width="461" height="461" rx="108.5" ry="108.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.20" stroke-width="3"/>
+  <!-- BetterAM Soundwave Note: stem right edge (x=199) is C1-tangent to the tilted notehead (cx=152, cy=348, rx=48, ry=35, rot=-18) -->
+  <g filter="url(#drop)">
+    <ellipse cx="152" cy="348" rx="48" ry="35" transform="rotate(-18 152 348)" fill="#FFFFFF"/>
+    <path d="M 163 341 L 163 148 C 163 135 172 125 185 122 L 314 98 C 327 95 338 106 338 119 L 338 170 C 338 180 330 188 320 188 C 310 188 302 180 302 170 L 302 152 L 199 172 L 199 341 Z" fill="#FFFFFF"/>
+    <rect x="254" y="262" width="28" height="94" rx="14" fill="#FFFFFF"/>
+    <rect x="304" y="216" width="28" height="158" rx="14" fill="#FFFFFF"/>
+    <rect x="354" y="272" width="28" height="76" rx="14" fill="#FFFFFF"/>
+  </g>
+</svg>

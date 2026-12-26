@@ -1,0 +1,41 @@
+name: BetterAM CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC (x64)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Generate WinUI 3 C++/WinRT Projections
+        shell: pwsh
+        run: ./scripts/gen-winrt.ps1
+
+      - name: Configure (Release x64)
+        shell: pwsh
+        run: >
+          cmake -S . -B build/release -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+          -DBETTERAM_BUILD_TESTS=ON
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build/release
+
+      - name: Run Test Suite
+        shell: pwsh
+        run: ctest --test-dir build/release --output-on-failure
+
+      - name: Verify Release Packaging
+        shell: pwsh
+        run: ./scripts/package-release.ps1 -Version "ci-check" -BuildDir "build/release" -OutDir "dist"

@@ -1,0 +1,9 @@
+{
+  "name": "betteram",
+  "version-semver": "0.1.0",
+  "description": "Clean-room visual, acoustic DSP, and extensibility studio for Apple Music on Windows.",
+  "dependencies": [
+    "sqlite3",
+    "nlohmann-json"
+  ]
+}
