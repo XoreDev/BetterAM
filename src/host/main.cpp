@@ -75,6 +75,32 @@ std::uint32_t find_running_process_pid(const wchar_t* exe_name) {
     return found;
 }
 
+bool has_other_process_named(const wchar_t* exe_name, std::uint32_t exclude_pid) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID != exclude_pid && _wcsicmp(pe.szExeFile, exe_name) == 0) {
+                found = true;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+bool is_process_alive(std::uint32_t pid) {
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!h) return false;
+    const bool alive = (WaitForSingleObject(h, 0) == WAIT_TIMEOUT);
+    CloseHandle(h);
+    return alive;
+}
+
 bool is_module_loaded_in_pid(std::uint32_t pid, const wchar_t* dll_name) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
     if (snap == INVALID_HANDLE_VALUE) return false;
@@ -306,22 +332,41 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        const std::string launch_id = make_launch_id();
-        const auto health = store.begin_launch(launch_id);
-
         // CRITICAL: Always resume the suspended MSIX main thread FIRST so Windows completes NT loader
-        // initialization before we call CreateRemoteThread(LoadLibraryW)!
+        // initialization before we inspect modules or call CreateRemoteThread(LoadLibraryW)!
         std::string rerr;
         static_cast<void>(betteram::win::resume_thread_by_id(tid, &rerr));
 
-        if (health.safe_mode_active) {
+        // If another AppleMusic.exe instance is already running, this process is a transient MSIX
+        // single-instance activation redirect that exits in ~50 ms. Never count it as a crash strike
+        // or overwrite last_launch_id for the real running UI instance!
+        if (has_other_process_named(L"AppleMusic.exe", pid)) {
+            return 0;
+        }
+
+        if (store.launch_health().safe_mode_active) {
             return 0;
         }
 
         // Wait cleanly until AppleMusic.exe finishes loading AMP.Utils.dll (up to 10 seconds).
+        // If a transient background activation exits before AMP.Utils.dll loads, do not burn a strike.
+        bool amp_utils_loaded = false;
         for (int wait_step = 0; wait_step < 40; ++wait_step) {
-            if (is_module_loaded_in_pid(pid, L"AMP.Utils.dll")) break;
+            if (!is_process_alive(pid)) return 0;
+            if (is_module_loaded_in_pid(pid, L"AMP.Utils.dll")) {
+                amp_utils_loaded = true;
+                break;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+        if (!amp_utils_loaded || !is_process_alive(pid)) {
+            return 0;
+        }
+
+        const std::string launch_id = make_launch_id();
+        const auto health = store.begin_launch(launch_id);
+        if (health.safe_mode_active) {
+            return 0;
         }
 
         if (!is_module_loaded_in_pid(pid, L"betteram-runtime.dll")) {
