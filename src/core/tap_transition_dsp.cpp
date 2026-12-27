@@ -223,6 +223,11 @@ void TapTransitionDsp::prepare(double sample_rate_hz, std::uint32_t channels) {
 
 void TapTransitionDsp::reset_dsp_state_noalloc() noexcept {
     elapsed_frames_ = 0u;
+    last_incoming_gain_ = 1.0;
+    soft_disarm_active_ = false;
+    soft_disarm_start_gain_ = 1.0;
+    soft_disarm_elapsed_ = 0u;
+    soft_disarm_total_frames_ = 0u;
     stretch_primed_ = false;
     stretch_wet_env_ = 0.0;
     stretch_frac_accum_ = 0.0;
@@ -351,6 +356,32 @@ void TapTransitionDsp::disarm() noexcept {
     cfg_.archetype = TapTransitionArchetype::PassThrough;
     stretch_engaged_ = false;
     elapsed_frames_ = 0u;
+    last_incoming_gain_ = 1.0;
+    soft_disarm_active_ = false;
+    soft_disarm_start_gain_ = 1.0;
+    soft_disarm_elapsed_ = 0u;
+    soft_disarm_total_frames_ = 0u;
+}
+
+void TapTransitionDsp::soft_disarm(double ramp_sec) noexcept {
+    if (!prepared_ || !armed_.load(std::memory_order_acquire) ||
+        cfg_.role != DeckRole::IncomingB ||
+        elapsed_frames_ == 0u ||
+        progress_.load(std::memory_order_acquire) >= 0.98f ||
+        last_incoming_gain_ >= 0.95) {
+        disarm();
+        return;
+    }
+    if (soft_disarm_active_) {
+        return;
+    }
+    const double clamped_sec = std::clamp(std::isfinite(ramp_sec) ? ramp_sec : 0.18, 0.02, 0.50);
+    soft_disarm_active_ = true;
+    soft_disarm_start_gain_ = std::clamp(last_incoming_gain_, 0.02, 0.98);
+    soft_disarm_elapsed_ = 0u;
+    soft_disarm_total_frames_ = std::max<std::uint64_t>(
+        1u, static_cast<std::uint64_t>(std::llround(clamped_sec * sample_rate_hz_)));
+    stretch_engaged_ = false;
 }
 
 // --- Read-Only Pre-Roll Capture (During delay_sec: ZERO writes to output buffers!) ---
@@ -1078,6 +1109,29 @@ void TapTransitionDsp::process_chunk_planar(
     std::size_t frames) noexcept {
     if (frames == 0u || ch == 0u) return;
 
+    // 0. Smooth gain-recovery ramp when IncomingB is cancelled mid-fade (prevents sudden +15 dB volume boom!).
+    if (soft_disarm_active_) {
+        const std::uint64_t total_r = std::max<std::uint64_t>(1u, soft_disarm_total_frames_);
+        const double inv_r = 1.0 / static_cast<double>(total_r);
+        for (std::size_t i = 0; i < frames; ++i) {
+            if (soft_disarm_elapsed_ >= total_r) {
+                break;
+            }
+            const double u = static_cast<double>(soft_disarm_elapsed_) * inv_r;
+            const double blend = 0.5 * (1.0 - std::cos(kPi * u));
+            const float g = static_cast<float>(soft_disarm_start_gain_ + (1.0 - soft_disarm_start_gain_) * blend);
+            for (std::uint32_t c = 0; c < ch; ++c) {
+                ch_ptrs[c][i] = flush_denormal_f32(sanitize_f32(ch_ptrs[c][i]) * g);
+            }
+            ++soft_disarm_elapsed_;
+            last_incoming_gain_ = static_cast<double>(g);
+        }
+        if (soft_disarm_elapsed_ >= total_r) {
+            disarm();
+        }
+        return;
+    }
+
     const std::uint64_t end_frame = elapsed_frames_ + frames;
 
     // 1. Pre-roll delay window: 100% bit-exact zero-write PassThrough (read-only capture for stretch/loop)
@@ -1137,6 +1191,15 @@ void TapTransitionDsp::process_chunk_planar(
         apply_stretch_chunk(sub_ptrs, ch, proc_frames, p_start, p_end);
     }
 
+    double in_sq_sum = 0.0;
+    const bool track_in_gain = (cfg_.role == DeckRole::IncomingB);
+    if (track_in_gain) {
+        for (std::size_t i = 0; i < proc_frames; ++i) {
+            const double s = static_cast<double>(sanitize_f32(sub_ptrs[0][i]));
+            in_sq_sum += s * s;
+        }
+    }
+
     // 4. Execute selected Musical DJ Archetype
     switch (cfg_.archetype) {
         case TapTransitionArchetype::BeatmatchBassSwap:
@@ -1164,6 +1227,20 @@ void TapTransitionDsp::process_chunk_planar(
     // 5. Optional Mid/Side 3D Stereo/Surround Spatial Handoff + Atmos <-> Stereo Loudness Compensation
     apply_spatial_handoff(sub_ptrs, ch, proc_frames, p_start, inv_dur);
     apply_atmos_loudness_trim(sub_ptrs, ch, proc_frames, p_start, inv_dur);
+
+    if (track_in_gain) {
+        double out_sq_sum = 0.0;
+        for (std::size_t i = 0; i < proc_frames; ++i) {
+            const double s = static_cast<double>(sanitize_f32(sub_ptrs[0][i]));
+            out_sq_sum += s * s;
+        }
+        if (in_sq_sum > 1e-10) {
+            const double ratio = std::sqrt(out_sq_sum / in_sq_sum);
+            last_incoming_gain_ = std::clamp(ratio, 0.02, 1.0);
+        } else {
+            last_incoming_gain_ = std::clamp(std::sin(std::clamp(p_end, 0.0, 1.0) * kHalfPi), 0.02, 1.0);
+        }
+    }
 
     // 6. Tail frames beyond duration_frames_ inside the same chunk
     if (proc_frames < active_frames) {

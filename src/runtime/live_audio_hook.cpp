@@ -1390,7 +1390,9 @@ HRESULT STDMETHODCALLTYPE hooked_release_buffer(IAudioRenderClient* self, UINT32
             g_audio.dual_stream_dsp.overlap_epoch.fetch_add(1u, std::memory_order_acq_rel);
             g_audio.dual_stream_dsp.overlap_start_tick_ms.store(now_ms, std::memory_order_release);
             g_audio.dual_stream_dsp.deck_b_vocal_env.store(0.0f, std::memory_order_relaxed);
-            g_audio.pending_dj_cancel.store(true, std::memory_order_release);
+            if (native_ov) {
+                g_audio.pending_dj_cancel.store(true, std::memory_order_release);
+            }
             // Defer diagnostic log to background worker (NEVER run std::ofstream on audio thread!)
             g_audio.diag_dual_begin_active.store(active_stream_count, std::memory_order_relaxed);
             g_audio.diag_dual_begin_a.store(oldest_active_stream, std::memory_order_relaxed);
@@ -2760,9 +2762,12 @@ void LiveAudioHook::sync_avcf_controls(AvcfOverlapController& avcf, bool db_auto
     }
 
     const bool has_qp = avcf.has_active_queue_player();
-    shm->avcf_native_overlap_active.store(has_qp ? 1u : 0u, std::memory_order_release);
-
     const auto snap = avcf.snapshot();
+    // Keep avcf_native_overlap_active = 1 whenever native AVFoundationCF hooks are installed & capable,
+    // even across brief AVCFQueuePlayerRemoveAllItems queue resets, so SilentStartFix never misfires
+    // the legacy single-stream fallback DJ AutoMix path (which attenuates Track B and can jump loud!).
+    const bool native_avcf_ready = has_qp || (snap.installed && snap.patched_iat_count > 0u);
+    shm->avcf_native_overlap_active.store(native_avcf_ready ? 1u : 0u, std::memory_order_release);
     shm->avcf_readback_advance_sec.store(static_cast<float>(snap.last_advance_time_sec), std::memory_order_relaxed);
 
     // Poll native FigPlayerOverlap active progress FIRST so active_overlap_start_tick_ms is up to date

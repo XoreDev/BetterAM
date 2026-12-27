@@ -957,6 +957,52 @@ BETTERAM_TEST(tap_dsp_reprepare_or_disarm_mid_fade_returns_immediately_to_bit_ex
     }
 }
 
+BETTERAM_TEST(tap_dsp_soft_disarm_smooth_recovery_no_volume_boom) {
+    constexpr double kSr = 48000.0;
+    TapTransitionDsp dsp_b;
+    dsp_b.prepare(kSr, 2u);
+
+    TapTransitionConfig cfg{};
+    cfg.role = DeckRole::IncomingB;
+    cfg.archetype = TapTransitionArchetype::SoftJoinBloom;
+    cfg.duration_sec = 8.0;
+    cfg.enable_spatial_handoff = false;
+
+    // 1. Unplayed IncomingB (elapsed_frames == 0): soft_disarm() MUST disarm immediately to unity PassThrough!
+    dsp_b.arm(cfg);
+    dsp_b.soft_disarm(0.18);
+    BETTERAM_CHECK(!dsp_b.is_armed());
+
+    // 2. Mid-fade IncomingB (low gain early in 8s fade-in): soft_disarm() MUST ramp smoothly to 1.0 over 180 ms
+    //    with zero abrupt sample-boundary jump, then automatically disarm to bit-exact PassThrough!
+    dsp_b.arm(cfg);
+    constexpr std::size_t kEarlyFrames = 4800u; // 100 ms into 8s fade-in (gain ~ 0.02..0.04)
+    constexpr std::size_t kRampFrames = 9600u;  // 200 ms (> 180 ms recovery ramp)
+    std::vector<float> full_l(kEarlyFrames + kRampFrames, 0.5f);
+    std::vector<float> full_r(kEarlyFrames + kRampFrames, 0.5f);
+
+    float* p_early[2]{full_l.data(), full_r.data()};
+    dsp_b.process_planar_f32(p_early, 2u, kEarlyFrames);
+    const float last_before_disarm = full_l[kEarlyFrames - 1u];
+    BETTERAM_CHECK(last_before_disarm < 0.10f);
+
+    dsp_b.soft_disarm(0.18);
+    BETTERAM_CHECK(dsp_b.is_armed());
+
+    float* p_ramp[2]{full_l.data() + kEarlyFrames, full_r.data() + kEarlyFrames};
+    dsp_b.process_planar_f32(p_ramp, 2u, kRampFrames);
+    BETTERAM_CHECK(!dsp_b.is_armed());
+
+    // Verify zero abrupt step jump at the disarm boundary and throughout the recovery ramp
+    float max_step = 0.0f;
+    for (std::size_t i = kEarlyFrames; i < full_l.size(); ++i) {
+        max_step = std::max(max_step, std::abs(full_l[i] - full_l[i - 1u]));
+    }
+    BETTERAM_CHECK(max_step < 0.02f);
+    // Final samples after 180 ms ramp must reach exact 1.0 unity PassThrough (0.5f input -> 0.5f output)
+    BETTERAM_CHECK_EQ(full_l.back(), 0.5f);
+}
+
 int main() {
     return betteram::test::run_all("betteram_test_tap_transition_dsp");
 }

@@ -71,6 +71,10 @@ public:
     // Immediately disarms back to 100% bit-exact PassThrough with zero heap allocations.
     void disarm() noexcept;
 
+    // Smoothly ramps an already-playing IncomingB fade-in back to 1.0 PassThrough over ramp_sec
+    // (avoiding abrupt low-to-loud volume jumps on seek/skip/cancel), or disarms immediately if unplayed.
+    void soft_disarm(double ramp_sec = 0.18) noexcept;
+
     // In-place processing entry points (zero RT heap allocations, 100% bit-exact zero-write when idle).
     void process_planar_f32(float* const* bufs, std::uint32_t ch, std::size_t frames) noexcept;
     void process_interleaved_f32(float* pcm, std::uint32_t ch, std::size_t frames) noexcept;
@@ -158,6 +162,11 @@ private:
     std::uint64_t elapsed_frames_{0};
     std::uint64_t delay_frames_{0};
     std::uint64_t duration_frames_{384000};
+    double last_incoming_gain_{1.0};
+    bool soft_disarm_active_{false};
+    double soft_disarm_start_gain_{1.0};
+    std::uint64_t soft_disarm_elapsed_{0};
+    std::uint64_t soft_disarm_total_frames_{0};
     bool stretch_engaged_{false};
     bool stretch_primed_{false};
     double stretch_wet_env_{0.0};

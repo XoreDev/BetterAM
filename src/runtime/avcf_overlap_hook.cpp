@@ -972,7 +972,8 @@ void tap_process_buffers(
         ctx->logged_done = false;
         ctx->has_last_pts = false;
         if (cfg.role == betteram::core::DeckRole::PassThrough) {
-            ctx->dsp.disarm();
+            // Smoothly ramp IncomingB back to 1.0 if already mid-fade (instant PassThrough if unplayed or OutgoingA).
+            ctx->dsp.soft_disarm();
         } else if (ctx->prepared.load(std::memory_order_acquire)) {
             ctx->dsp.arm(cfg);
             try {
@@ -999,7 +1000,7 @@ void tap_process_buffers(
         if (ctx->dsp.is_armed() && ctx->has_last_pts &&
             std::abs(pts_sec - ctx->expected_next_pts_sec) > 0.65) {
             const bool was_b = (ctx->dsp.role() == betteram::core::DeckRole::IncomingB);
-            ctx->dsp.disarm();
+            ctx->dsp.soft_disarm();
             ctx->mode.store(0u, std::memory_order_release);
             if (was_b && g_avcf.active_overlap_start_tick_ms.load(std::memory_order_acquire) != 0u) {
                 g_avcf.active_overlap_seek_cancelled.store(true, std::memory_order_release);
@@ -1813,6 +1814,27 @@ void hooked_queue_player_advance_to_next(void* queue_player) {
     const bool active = g_avcf.hook_active.load(std::memory_order_acquire);
     void* before_item = active ? copy_current_item_retained(queue_player) : nullptr;
 
+    // If user manually skips to the next song while an overlap was active or pre-armed,
+    // disarm BOTH outgoing and incoming taps BEFORE advancing so the next song starts at
+    // clean 100% PassThrough volume from frame 0 (never stuck in a low-volume IncomingB fade-in!).
+    if (active && queue_player) {
+        if (before_item) {
+            if (TapFadeContext* ctx_a = lookup_tap_context_for_item(before_item)) {
+                ctx_a->disarm();
+            }
+            disarm_next_item_tap(queue_player, before_item);
+        }
+        if (g_avcf.active_overlap_start_tick_ms.load(std::memory_order_acquire) != 0u) {
+            finalize_active_overlap("advance_to_next");
+        } else if (g_avcf.scheduled_item_a.load(std::memory_order_acquire) != nullptr) {
+            set_retained_scheduled_item_a(nullptr);
+            g_avcf.scheduled_adv_ts_sec.store(0.0, std::memory_order_relaxed);
+            g_avcf.scheduled_blend_sec.store(0.0, std::memory_order_relaxed);
+            g_avcf.isolated_taps_handling_overlap.store(false, std::memory_order_release);
+            clear_prearm_deglitch_window();
+        }
+    }
+
     const auto orig = reinterpret_cast<AvcfResolvedSymbols::QueuePlayerAdvanceToNextItemFn>(
         g_avcf.orig_queue_player_advance_to_next.load(std::memory_order_acquire));
     if (orig) {
@@ -1825,6 +1847,13 @@ void hooked_queue_player_advance_to_next(void* queue_player) {
             set_retained_queue_player(queue_player);
         }
         void* after_item = copy_current_item_retained(queue_player);
+        if (after_item) {
+            if (TapFadeContext* ctx_after = lookup_tap_context_for_item(after_item)) {
+                if (ctx_after->mode.load(std::memory_order_acquire) != 0u) {
+                    ctx_after->disarm();
+                }
+            }
+        }
         const std::uint32_t depth = query_queue_depth(queue_player);
         g_avcf.queue_depth.store(depth, std::memory_order_relaxed);
 
@@ -1955,6 +1984,9 @@ std::int32_t hooked_queue_player_remove_item(void* queue_player, void* item) {
 void hooked_queue_player_remove_all_items(void* queue_player) {
     const bool active = g_avcf.hook_active.load(std::memory_order_acquire);
     if (active) {
+        // Disarm any active/scheduled overlap taps cleanly BEFORE tearing down the queue so
+        // stale overlap flags or IncomingB fade-ins never leak into the next song/playlist.
+        release_all_overlap_items("remove_all_items");
         // Detach our retained reference BEFORE Apple tears down or replaces this AVCFQueuePlayer
         // (eliminates UAF in AVCFQueuePlayerCopyCurrentItems when old player is destroyed!).
         // If Apple reuses the same player for a new playlist, hooked_queue_player_insert_item re-adopts it.

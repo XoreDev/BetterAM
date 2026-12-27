@@ -1889,7 +1889,10 @@ struct SilentStartFix::Impl {
             // --- Root-Cause WASAPI Silent-Start Audio Fix (Zero False Cut-Outs!) ---
             const bool fix_active = betteram::core::has_playback_effect(
                 resolve_active_effects_mask(), betteram::core::PlaybackEffectId::SilentStartFix);
-            if (!fix_active || confirmed_audible || attempts_on_track >= 1) {
+            const bool mix_or_fade_active = fade_in_active || (shm.get() && (
+                shm.get()->avcf_overlap_in_progress.load(std::memory_order_acquire) != 0u ||
+                shm.get()->automix_phase.load(std::memory_order_acquire) != 0u));
+            if (!fix_active || mix_or_fade_active || confirmed_audible || attempts_on_track >= 1) {
                 return;
             }
 
