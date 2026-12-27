@@ -2074,6 +2074,14 @@ void runtime_worker_main_inner() {
         log_audio("betteram-runtime AudioEngine loaded in AMPLibraryAgent.exe (PID " +
                   std::to_string(GetCurrentProcessId()) + ")");
 
+        // Protect CoreMedia audio decoder/resampler threads from background 1 Hz CPU bursts
+        // (Apple Music spawns AMPLibraryAgent at NORMAL_PRIORITY_CLASS with a 10 ms WASAPI buffer).
+        if (GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS) {
+            if (SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS)) {
+                log_audio("[AudioEngine] Raised AMPLibraryAgent priority class to ABOVE_NORMAL.");
+            }
+        }
+
         betteram::runtime::LiveAudioHook audio_hook(root, log_audio);
         // Retry hook install briefly in case AudioSes.dll is still initializing on cold start.
         for (int attempt = 0; attempt < 20 && !g_shutdown_requested.load(std::memory_order_acquire); ++attempt) {
@@ -2169,8 +2177,12 @@ void runtime_worker_main_inner() {
             write_active_audio_device_json(root, fallback);
         }
 
+        betteram::runtime::AudioTelemetryShmHandle poll_shm;
+        static_cast<void>(poll_shm.open(root));
         while (!g_shutdown_requested.load(std::memory_order_acquire)) {
-            if (db_poll_tick % 10 == 0) {
+            const bool shm_driven =
+                poll_shm.get() && poll_shm.get()->control_generation.load(std::memory_order_acquire) > 0u;
+            if (!shm_driven && (db_poll_tick % 100 == 0)) {
                 cached_db_preset = store.get_setting("dsp.profile").value_or("off");
                 cached_db_custom = store.get_setting("dsp.custom_eq").value_or("");
                 cached_effects_mask = load_effects_mask(store);
@@ -2182,7 +2194,10 @@ void runtime_worker_main_inner() {
             audio_hook.sync_controls_from_shm_or_db(
                 cached_db_preset, cached_db_custom, cached_night, cached_effects_mask);
             audio_hook.sync_avcf_controls(avcf_hook, cached_automix);
-            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const bool fast_poll = poll_shm.get() && (
+                poll_shm.get()->avcf_overlap_in_progress.load(std::memory_order_relaxed) != 0u ||
+                poll_shm.get()->desktop_lyrics_enabled.load(std::memory_order_relaxed) != 0u);
+            std::this_thread::sleep_for(std::chrono::milliseconds(fast_poll ? 15 : 40));
             ++db_poll_tick;
         }
         audio_dev_watcher.stop();

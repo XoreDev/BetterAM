@@ -907,6 +907,10 @@ struct GlobalAudioEngineState {
     std::uint64_t last_avcf_mix_now_gen{0};
     std::uint64_t last_avcf_hook_events{0};
     std::uint64_t last_up_next_poll_ms{0};
+    std::uint64_t last_clock_poll_ms{0};
+    float cached_avcf_rate{1.0f};
+    bool meta_a_populated{false};
+    bool meta_b_populated{false};
     std::uint32_t last_applied_avcf_style{0xFFFFFFFFu};
     bool last_applied_avcf_enabled{false};
     float pending_overlap_tempo_ratio{1.0f};
@@ -1167,7 +1171,16 @@ HRESULT STDMETHODCALLTYPE hooked_initialize(
     REFERENCE_TIME periodicity,
     const WAVEFORMATEX* fmt,
     LPCGUID session_guid) {
-    const HRESULT hr = g_audio.orig_initialize(self, share_mode, stream_flags, buf_dur, periodicity, fmt, session_guid);
+    constexpr REFERENCE_TIME kMinSharedBufferHns = 500000; // 50 ms jitter cushion in WASAPI Shared Mode (Apple Music defaults to 10 ms even at 192 kHz)
+    REFERENCE_TIME effective_buf_dur = buf_dur;
+    if (share_mode == AUDCLNT_SHAREMODE_SHARED && buf_dur > 0 && buf_dur < kMinSharedBufferHns) {
+        effective_buf_dur = kMinSharedBufferHns;
+    }
+    HRESULT hr = g_audio.orig_initialize(self, share_mode, stream_flags, effective_buf_dur, periodicity, fmt, session_guid);
+    if (FAILED(hr) && effective_buf_dur != buf_dur) {
+        effective_buf_dur = buf_dur;
+        hr = g_audio.orig_initialize(self, share_mode, stream_flags, buf_dur, periodicity, fmt, session_guid);
+    }
     if (fmt) {
         const StreamMeta meta = parse_waveformat(fmt);
         if (SUCCEEDED(hr)) {
@@ -1191,7 +1204,8 @@ HRESULT STDMETHODCALLTYPE hooked_initialize(
         oss << "Initialize client=" << self
             << " mode=" << static_cast<int>(share_mode)
             << " flags=0x" << std::hex << stream_flags << std::dec
-            << " buf_ms=" << (buf_dur / 10000)
+            << " buf_ms=" << (effective_buf_dur / 10000)
+            << "(req=" << (buf_dur / 10000) << ")"
             << " per_ms=" << (periodicity / 10000)
             << " fmt=" << meta.sample_rate_hz << "Hz/" << meta.bit_depth << "b/" << meta.channels << "ch/" << (meta.is_ieee_float ? "flt" : "pcm")
             << " hr=0x" << std::hex << static_cast<std::uint32_t>(hr);
@@ -2333,10 +2347,14 @@ void LiveAudioHook::sync_controls_from_shm_or_db(
         }
         g_audio.mixtape_last_requested = req_rec;
 
-        const auto st = g_audio.mixtape_recorder.status();
-        shm->mixtape_is_recording.store(st.is_recording ? 1u : 0u, std::memory_order_release);
-        shm->mixtape_elapsed_sec.store(static_cast<float>(st.elapsed_sec), std::memory_order_relaxed);
-        shm->mixtape_bytes_written.store(st.bytes_written, std::memory_order_relaxed);
+        if (req_rec || cur_rec) {
+            const auto st = g_audio.mixtape_recorder.status();
+            shm->mixtape_is_recording.store(st.is_recording ? 1u : 0u, std::memory_order_release);
+            shm->mixtape_elapsed_sec.store(static_cast<float>(st.elapsed_sec), std::memory_order_relaxed);
+            shm->mixtape_bytes_written.store(st.bytes_written, std::memory_order_relaxed);
+        } else {
+            shm->mixtape_is_recording.store(0u, std::memory_order_relaxed);
+        }
     }
 
     // Off-audio-thread BetterAM Sing Pro control loop (~10 Hz):
@@ -2351,7 +2369,7 @@ void LiveAudioHook::sync_controls_from_shm_or_db(
             g_audio.last_sing_control_poll_ms = sing_now_ms;
 
             if (g_audio.last_sing_model_inspect_ms == 0u ||
-                (sing_now_ms - g_audio.last_sing_model_inspect_ms) >= 1000u) {
+                (sing_now_ms - g_audio.last_sing_model_inspect_ms) >= 5000u) {
                 g_audio.last_sing_model_inspect_ms = sing_now_ms;
                 const auto mstat = g_audio.sing_model_inspector.inspect_status();
                 if (mstat.voc_ft_ready != g_audio.last_voc_ft_ready ||
@@ -2469,16 +2487,27 @@ void LiveAudioHook::sync_controls_from_shm_or_db(
 
     const std::uint64_t gen = shm->control_generation.load(std::memory_order_acquire);
     const bool use_shm_controls = (gen > 0);
+    const auto shm_fx_cfg = read_shm_effects_config_lockfree(shm);
+    const bool cfg_changed =
+        (shm_fx_cfg.sing_karaoke_enabled != g_audio.last_synced_sing_karaoke) ||
+        (shm_fx_cfg.sing_vocal_isolate != g_audio.last_synced_sing_isolate) ||
+        (shm_fx_cfg.atmos_leveler_enabled != g_audio.last_synced_atmos_leveler) ||
+        (std::abs(shm_fx_cfg.sing_vocal_level - g_audio.last_synced_sing_vocal_level) >= 0.005f);
 
-    std::string preset_id = db_preset_id;
-    bool use_custom = (db_preset_id == "custom-10band");
-    bool master_on = (db_preset_id != "off" && !db_preset_id.empty());
+    if (use_shm_controls && gen == g_audio.last_seen_control_gen && !cfg_changed) {
+        return;
+    }
+
+    std::string preset_id;
+    bool use_custom = false;
+    bool master_on = false;
     std::uint32_t xf_ovr = 0;
     bool night_on = night_mode_on;
     std::uint64_t raw_effects_mask = db_effects_mask;
-    std::array<float, kEqBandCount> custom_gains = parse_custom_csv(db_custom_csv);
+    std::array<float, kEqBandCount> custom_gains{};
 
     if (use_shm_controls) {
+        g_audio.last_seen_control_gen = gen;
         master_on = shm->dsp_master_enabled.load(std::memory_order_acquire) != 0;
         use_custom = shm->use_custom_eq.load(std::memory_order_acquire) != 0;
         xf_ovr = shm->crossfeed_override.load(std::memory_order_acquire);
@@ -2488,6 +2517,11 @@ void LiveAudioHook::sync_controls_from_shm_or_db(
         char id_buf[65]{};
         std::memcpy(id_buf, shm->requested_preset_id, 64);
         preset_id = id_buf;
+    } else {
+        preset_id = db_preset_id;
+        use_custom = (db_preset_id == "custom-10band");
+        master_on = (db_preset_id != "off" && !db_preset_id.empty());
+        custom_gains = parse_custom_csv(db_custom_csv);
     }
 
     // Legacy compatibility: ensure LateNightWhisper bit mirrors night_on when set,
@@ -2497,12 +2531,6 @@ void LiveAudioHook::sync_controls_from_shm_or_db(
     }
 
     const std::uint64_t audio_fx_mask = raw_effects_mask & betteram::core::kAudioDspEffectsMask;
-    const auto shm_fx_cfg = read_shm_effects_config_lockfree(shm);
-    const bool cfg_changed =
-        (shm_fx_cfg.sing_karaoke_enabled != g_audio.last_synced_sing_karaoke) ||
-        (shm_fx_cfg.sing_vocal_isolate != g_audio.last_synced_sing_isolate) ||
-        (shm_fx_cfg.atmos_leveler_enabled != g_audio.last_synced_atmos_leveler) ||
-        (std::abs(shm_fx_cfg.sing_vocal_level - g_audio.last_synced_sing_vocal_level) >= 0.005f);
 
     if (cfg_changed) {
         const bool was_cfg_on = g_audio.last_synced_sing_karaoke ||
@@ -2825,6 +2853,7 @@ void LiveAudioHook::sync_avcf_controls(AvcfOverlapController& avcf, bool db_auto
     //  1. NEVER call AVCFPlayerSetRate while native FigPlayerOverlap or dual WASAPI streams are active
     //     (CoreMedia!playeroverlap_SetRateCommon cancels outroItem on any SetRate call).
     //  2. NEVER call AVCFPlayerSetRate while paused/stopped (cur_rate <= 0.01f) to avoid auto-unpausing.
+    const std::uint64_t now_ms = GetTickCount64();
     if (has_qp) {
         const bool overlap_busy = native_ov_now || dual_wasapi_now || avcf.is_in_prearm_deglitch_window();
         float desired_rate = shm->requested_playback_rate.load(std::memory_order_acquire);
@@ -2843,51 +2872,82 @@ void LiveAudioHook::sync_avcf_controls(AvcfOverlapController& avcf, bool db_auto
             desired_rate = 1.0f;
         }
 
-        float cur_rate = avcf.get_player_rate();
-        if (!overlap_busy && std::isfinite(cur_rate) && cur_rate > 0.01f) {
-            if (desired_rate != 1.0f) {
-                if (std::abs(cur_rate - desired_rate) >= 0.008f) {
-                    // Arm diffused ambient wash bridge BEFORE CoreMedia flushes its rate-change audio queue!
-                    g_audio.rate_bridge.arm(GetTickCount64(), 650u);
-                    if (avcf.set_player_rate(desired_rate)) {
+        // Throttle CoreMedia playback clock + rate polling so we never contend with CoreMedia's
+        // internal FigPlayer lock at 66 Hz: 33 ms (30 Hz) when live synced lyrics are open,
+        // 200 ms (5 Hz) during normal playback, or immediately whenever a rate change is requested.
+        const bool lyrics_live_active =
+            (shm->desktop_lyrics_enabled.load(std::memory_order_relaxed) != 0u) ||
+            (shm->visualizer_enabled.load(std::memory_order_relaxed) != 0u &&
+             shm->visualizer_mode.load(std::memory_order_relaxed) == 3u);
+        const std::uint64_t clock_period_ms = lyrics_live_active ? 33u : 200u;
+        const bool rate_change_needed =
+            (desired_rate != 1.0f && std::abs(g_audio.cached_avcf_rate - desired_rate) >= 0.008f) ||
+            (desired_rate == 1.0f && (g_audio.avcf_rate_modified || std::abs(g_audio.cached_avcf_rate - 1.0f) >= 0.008f));
+        const bool clock_due =
+            rate_change_needed ||
+            g_audio.last_clock_poll_ms == 0u ||
+            now_ms < g_audio.last_clock_poll_ms ||
+            (now_ms - g_audio.last_clock_poll_ms) >= clock_period_ms;
+
+        if (clock_due) {
+            g_audio.last_clock_poll_ms = now_ms;
+            double hw_pos = 0.0;
+            double hw_dur = 0.0;
+            float cur_rate = g_audio.cached_avcf_rate;
+            if (avcf.read_live_playback_clock(hw_pos, hw_dur, cur_rate)) {
+                publish_avcf_clock(shm, hw_pos, hw_dur, cur_rate);
+            } else {
+                cur_rate = avcf.get_player_rate();
+            }
+
+            if (!overlap_busy && std::isfinite(cur_rate) && cur_rate > 0.01f) {
+                if (desired_rate != 1.0f) {
+                    if (std::abs(cur_rate - desired_rate) >= 0.008f) {
+                        // Arm diffused ambient wash bridge BEFORE CoreMedia flushes its rate-change audio queue!
+                        g_audio.rate_bridge.arm(GetTickCount64(), 650u);
+                        if (avcf.set_player_rate(desired_rate)) {
+                            g_audio.avcf_rate_modified = true;
+                            cur_rate = desired_rate;
+                        }
+                    } else {
                         g_audio.avcf_rate_modified = true;
-                        cur_rate = desired_rate;
                     }
-                } else {
-                    g_audio.avcf_rate_modified = true;
-                }
-            } else if (g_audio.avcf_rate_modified || std::abs(cur_rate - 1.0f) >= 0.008f) {
-                g_audio.rate_bridge.arm(GetTickCount64(), 650u);
-                if (avcf.set_player_rate(1.0f)) {
-                    g_audio.avcf_rate_modified = false;
-                    cur_rate = 1.0f;
+                } else if (g_audio.avcf_rate_modified || std::abs(cur_rate - 1.0f) >= 0.008f) {
+                    g_audio.rate_bridge.arm(GetTickCount64(), 650u);
+                    if (avcf.set_player_rate(1.0f)) {
+                        g_audio.avcf_rate_modified = false;
+                        cur_rate = 1.0f;
+                    }
                 }
             }
-        }
-        shm->applied_playback_rate.store(
-            (std::isfinite(cur_rate) && cur_rate >= 0.0f) ? cur_rate : 1.0f,
-            std::memory_order_release);
-
-        // Publish sub-millisecond CoreMedia playback clock (AVCFPlayerItemGetCurrentTime + QPC)
-        // at ~66 Hz (every 15 ms) into SHM v13 for 0 ms lag Desktop Lyrics & Lyrics Cinema!
-        double hw_pos = 0.0;
-        double hw_dur = 0.0;
-        float hw_rate = 0.0f;
-        if (avcf.read_live_playback_clock(hw_pos, hw_dur, hw_rate)) {
-            publish_avcf_clock(shm, hw_pos, hw_dur, hw_rate);
+            if (std::isfinite(cur_rate) && cur_rate >= 0.0f) {
+                g_audio.cached_avcf_rate = cur_rate;
+                shm->applied_playback_rate.store(cur_rate, std::memory_order_release);
+            }
         }
     } else {
+        g_audio.cached_avcf_rate = 1.0f;
         shm->applied_playback_rate.store(1.0f, std::memory_order_release);
     }
 
-    // Best-effort Track A + Up Next (Track B) Apple metadata & Atmos telemetry publish (on queue events or every 400 ms).
-    const std::uint64_t now_ms = GetTickCount64();
-    if (has_qp && (snap.hook_event_count != g_audio.last_avcf_hook_events ||
-                   (now_ms - g_audio.last_up_next_poll_ms) >= 400u)) {
+    // Event-driven Track A + Up Next (Track B) Apple metadata & Atmos telemetry publish:
+    // ONLY walk CoreMedia's FigAsset metadata dictionaries on queue/hook events (or retry every 3 s
+    // if metadata wasn't ready yet), NEVER every 400 ms throughout an entire song!
+    const bool hook_changed = (snap.hook_event_count != g_audio.last_avcf_hook_events);
+    if (hook_changed) {
+        g_audio.meta_a_populated = false;
+        g_audio.meta_b_populated = false;
+    }
+    const bool meta_retry_due =
+        (!g_audio.meta_a_populated || (!g_audio.meta_b_populated && snap.queue_depth >= 2u)) &&
+        (g_audio.last_up_next_poll_ms == 0u || now_ms < g_audio.last_up_next_poll_ms ||
+         (now_ms - g_audio.last_up_next_poll_ms) >= 3000u);
+    if (has_qp && (hook_changed || meta_retry_due)) {
         g_audio.last_avcf_hook_events = snap.hook_event_count;
         g_audio.last_up_next_poll_ms = now_ms;
 
         const auto meta_a = avcf.copy_track_metadata(0);
+        g_audio.meta_a_populated = meta_a.valid;
         if (meta_a.valid) {
             shm->track_a_is_atmos.store(meta_a.is_atmos ? 1u : 0u, std::memory_order_relaxed);
             shm->track_a_tap_channels.store(meta_a.channels, std::memory_order_relaxed);
@@ -2905,6 +2965,7 @@ void LiveAudioHook::sync_avcf_controls(AvcfOverlapController& avcf, bool db_auto
         }
 
         const auto meta_b = avcf.copy_track_metadata(1);
+        g_audio.meta_b_populated = meta_b.valid;
         if (meta_b.valid) {
             copy_cstr(shm->up_next_title, sizeof(shm->up_next_title), meta_b.title.c_str());
             copy_cstr(shm->up_next_artist, sizeof(shm->up_next_artist), meta_b.artist.c_str());

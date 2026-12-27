@@ -866,6 +866,11 @@ void tap_cb_mt_process(
     CoreAudioBufferList* buf_list,
     std::int64_t* number_frames_out,
     std::uint32_t* flags_out) noexcept {
+    thread_local bool s_tap_thread_boosted = false;
+    if (!s_tap_thread_boosted) {
+        s_tap_thread_boosted = true;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
     if (!g_avcf.syms.mt_audio_tap_get_track_source_audio || !buf_list || !number_frames_out || !flags_out) {
         return;
     }
@@ -887,6 +892,11 @@ void tap_cb_process(
     CoreAudioBufferList* buf_list,
     std::int64_t* number_frames_out,
     std::uint32_t* flags_out) noexcept {
+    thread_local bool s_tap_thread_boosted = false;
+    if (!s_tap_thread_boosted) {
+        s_tap_thread_boosted = true;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
     if (!g_avcf.syms.mt_audio_tap_get_source_audio || !buf_list || !number_frames_out || !flags_out) {
         return;
     }
@@ -3208,84 +3218,94 @@ bool AvcfOverlapController::poll_native_overlap_progress(float& progress_out) no
     // Just-In-Time (JIT) natural outro arming:
     // Keep advanceTimeForOverlappedPlayback == kCMTimeInvalid for 99% of normal playback,
     // and arm CoreMedia ONLY ~0.90s before the outro transition actually begins!
+    // Throttle mid-track polling to 250 ms (4 Hz instead of 66 Hz) and skip is_next_item_prepared
+    // until within 4 seconds of the outro to avoid contending on CoreMedia's FigPlayer lock.
+    static std::atomic<std::uint64_t> s_last_jit_poll_ms{0u};
     if (!sched_item && g_avcf.pending_jit_active.load(std::memory_order_acquire) &&
         player && g_avcf.syms.can_control_overlap() && g_avcf.syms.item_get_current_time) {
+        const std::uint64_t prev_jit = s_last_jit_poll_ms.load(std::memory_order_relaxed);
+        const bool jit_due = (prev_jit == 0u || now_ms < prev_jit || (now_ms - prev_jit) >= 250u);
         const double jit_ov = g_avcf.pending_jit_overlap_sec.load(std::memory_order_relaxed);
         const double jit_cue = g_avcf.pending_jit_cue_in_sec.load(std::memory_order_relaxed);
-        if (jit_ov >= 1.0 && query_queue_depth(player) >= 2u) {
-            void* jit_cur = copy_current_item_retained(player);
-            if (jit_cur) {
-                const CMTime dur_cm = g_avcf.syms.item_get_duration(jit_cur);
-                const CMTime cur_cm = g_avcf.syms.item_get_current_time(jit_cur);
-                if (cmtime_is_numeric(dur_cm) && cmtime_is_numeric(cur_cm)) {
-                    const double dur_sec = cmtime_to_seconds(dur_cm);
-                    const double cur_sec = cmtime_to_seconds(cur_cm);
-                    if (std::isfinite(dur_sec) && std::isfinite(cur_sec) &&
-                        dur_sec > 2.5 && cur_sec >= 0.0 && cur_sec < dur_sec - 1.2) {
-                        const double max_ov = std::min(24.0, dur_sec * 0.45);
-                        double eff_ov = std::clamp(jit_ov, 1.0, std::max(1.0, max_ov));
-                        double adv_ts_jit = dur_sec - eff_ov;
-                        const bool next_ready = is_next_item_prepared(player, jit_cur);
-                        constexpr double kJitPreparedLeadSec = 0.18;
-                        constexpr double kJitUnpreparedLeadSec = 1.40;
-                        const double jit_lead = next_ready ? kJitPreparedLeadSec : kJitUnpreparedLeadSec;
-                        if (cur_sec >= adv_ts_jit - jit_lead) {
-                            const double min_gap = next_ready ? 0.08 : 0.35;
-                            const double bump_gap = next_ready ? 0.14 : 0.50;
-                            if (adv_ts_jit <= cur_sec + min_gap) {
-                                adv_ts_jit = std::min(cur_sec + bump_gap, dur_sec - 1.0);
-                                eff_ov = std::max(0.5, dur_sec - adv_ts_jit);
-                            }
-                            if (jit_cue > 0.35) {
-                                static_cast<void>(cue_next_item_seconds(jit_cue));
-                            }
-                            const double delay_s = std::clamp(adv_ts_jit - cur_sec, 0.0, 2.0);
-                            mark_prearm_deglitch_window(delay_s);
-                            const CMTime target = make_cmtime_seconds(adv_ts_jit, 600);
-                            g_avcf.syms.item_set_advance_time_for_overlap(jit_cur, target);
-
-                            double rb_ov = eff_ov;
-                            std::string rb_str = "n/a";
-                            if (g_avcf.syms.item_get_advance_time_for_overlap) {
-                                const CMTime rb = g_avcf.syms.item_get_advance_time_for_overlap(jit_cur);
-                                rb_str = format_cmtime(rb);
-                                if (cmtime_is_numeric(rb)) {
-                                    const double rb_ts = cmtime_to_seconds(rb);
-                                    if (std::isfinite(rb_ts) && rb_ts > 0.0 && rb_ts < dur_sec) {
-                                        rb_ov = dur_sec - rb_ts;
+        if (jit_due && jit_ov >= 1.0) {
+            s_last_jit_poll_ms.store(now_ms, std::memory_order_relaxed);
+            if (query_queue_depth(player) >= 2u) {
+                void* jit_cur = copy_current_item_retained(player);
+                if (jit_cur) {
+                    const CMTime dur_cm = g_avcf.syms.item_get_duration(jit_cur);
+                    const CMTime cur_cm = g_avcf.syms.item_get_current_time(jit_cur);
+                    if (cmtime_is_numeric(dur_cm) && cmtime_is_numeric(cur_cm)) {
+                        const double dur_sec = cmtime_to_seconds(dur_cm);
+                        const double cur_sec = cmtime_to_seconds(cur_cm);
+                        if (std::isfinite(dur_sec) && std::isfinite(cur_sec) &&
+                            dur_sec > 2.5 && cur_sec >= 0.0 && cur_sec < dur_sec - 1.2) {
+                            const double max_ov = std::min(24.0, dur_sec * 0.45);
+                            double eff_ov = std::clamp(jit_ov, 1.0, std::max(1.0, max_ov));
+                            double adv_ts_jit = dur_sec - eff_ov;
+                            if (cur_sec >= adv_ts_jit - 4.0) {
+                                const bool next_ready = is_next_item_prepared(player, jit_cur);
+                                constexpr double kJitPreparedLeadSec = 0.18;
+                                constexpr double kJitUnpreparedLeadSec = 1.40;
+                                const double jit_lead = next_ready ? kJitPreparedLeadSec : kJitUnpreparedLeadSec;
+                                if (cur_sec >= adv_ts_jit - jit_lead) {
+                                    const double min_gap = next_ready ? 0.08 : 0.35;
+                                    const double bump_gap = next_ready ? 0.14 : 0.50;
+                                    if (adv_ts_jit <= cur_sec + min_gap) {
+                                        adv_ts_jit = std::min(cur_sec + bump_gap, dur_sec - 1.0);
+                                        eff_ov = std::max(0.5, dur_sec - adv_ts_jit);
                                     }
+                                    if (jit_cue > 0.35) {
+                                        static_cast<void>(cue_next_item_seconds(jit_cue));
+                                    }
+                                    const double delay_s = std::clamp(adv_ts_jit - cur_sec, 0.0, 2.0);
+                                    mark_prearm_deglitch_window(delay_s);
+                                    const CMTime target = make_cmtime_seconds(adv_ts_jit, 600);
+                                    g_avcf.syms.item_set_advance_time_for_overlap(jit_cur, target);
+
+                                    double rb_ov = eff_ov;
+                                    std::string rb_str = "n/a";
+                                    if (g_avcf.syms.item_get_advance_time_for_overlap) {
+                                        const CMTime rb = g_avcf.syms.item_get_advance_time_for_overlap(jit_cur);
+                                        rb_str = format_cmtime(rb);
+                                        if (cmtime_is_numeric(rb)) {
+                                            const double rb_ts = cmtime_to_seconds(rb);
+                                            if (std::isfinite(rb_ts) && rb_ts > 0.0 && rb_ts < dur_sec) {
+                                                rb_ov = dur_sec - rb_ts;
+                                            }
+                                        }
+                                    }
+
+                                    g_avcf.last_advance_time_sec.store(rb_ov, std::memory_order_relaxed);
+                                    g_avcf.scheduled_adv_ts_sec.store(adv_ts_jit, std::memory_order_relaxed);
+                                    g_avcf.scheduled_blend_sec.store(rb_ov, std::memory_order_relaxed);
+                                    g_avcf.scheduled_cue_in_sec.store(jit_cue, std::memory_order_relaxed);
+                                    set_retained_scheduled_item_a(jit_cur);
+                                    {
+                                        std::scoped_lock lk(g_avcf.overlap_state_mu);
+                                        g_avcf.scheduled_locked_item_a = jit_cur;
+                                    }
+                                    attach_isolated_overlap_taps(player, jit_cur, delay_s, rb_ov, "jit_natural_arm");
+
+                                    std::ostringstream oss;
+                                    oss << "CTRL jit_arm_overlap player=" << format_ptr(player)
+                                        << " item=" << format_ptr(jit_cur)
+                                        << " cur=" << std::fixed << std::setprecision(3) << cur_sec << "s"
+                                        << " dur=" << dur_sec << "s"
+                                        << " adv_ts=" << adv_ts_jit << "s"
+                                        << " eff_overlap=" << rb_ov << "s"
+                                        << " delay=" << delay_s << "s"
+                                        << " prepB=" << (next_ready ? "1" : "0")
+                                        << " readback_ts=" << rb_str;
+                                    g_avcf.logger.enqueue(oss.str());
+
+                                    sched_item = jit_cur;
+                                    sched_blend = rb_ov;
                                 }
                             }
-
-                            g_avcf.last_advance_time_sec.store(rb_ov, std::memory_order_relaxed);
-                            g_avcf.scheduled_adv_ts_sec.store(adv_ts_jit, std::memory_order_relaxed);
-                            g_avcf.scheduled_blend_sec.store(rb_ov, std::memory_order_relaxed);
-                            g_avcf.scheduled_cue_in_sec.store(jit_cue, std::memory_order_relaxed);
-                            set_retained_scheduled_item_a(jit_cur);
-                            {
-                                std::scoped_lock lk(g_avcf.overlap_state_mu);
-                                g_avcf.scheduled_locked_item_a = jit_cur;
-                            }
-                            attach_isolated_overlap_taps(player, jit_cur, delay_s, rb_ov, "jit_natural_arm");
-
-                            std::ostringstream oss;
-                            oss << "CTRL jit_arm_overlap player=" << format_ptr(player)
-                                << " item=" << format_ptr(jit_cur)
-                                << " cur=" << std::fixed << std::setprecision(3) << cur_sec << "s"
-                                << " dur=" << dur_sec << "s"
-                                << " adv_ts=" << adv_ts_jit << "s"
-                                << " eff_overlap=" << rb_ov << "s"
-                                << " delay=" << delay_s << "s"
-                                << " prepB=" << (next_ready ? "1" : "0")
-                                << " readback_ts=" << rb_str;
-                            g_avcf.logger.enqueue(oss.str());
-
-                            sched_item = jit_cur;
-                            sched_blend = rb_ov;
                         }
                     }
+                    g_avcf.syms.cf_release(jit_cur);
                 }
-                g_avcf.syms.cf_release(jit_cur);
             }
         }
     }
