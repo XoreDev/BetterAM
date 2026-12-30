@@ -191,7 +191,17 @@ struct GlobalAvcfState {
     std::atomic<float> last_player_volume{-1.0f};
     std::atomic<bool> has_seen_player_volume{false};
     std::atomic<bool> volume_reassert_pending{false};
+    std::atomic<std::uint64_t> last_volume_enforced_tick_ms{0u};
     std::atomic<std::uint64_t> hook_event_count{0};
+
+    // Dual-Point Silent-Start Oracle telemetry (Point A = CoreMedia AudioTap, lock-free!)
+    std::atomic<std::uint64_t> lead_item_gen{0u};
+    std::atomic<std::uint64_t> lead_item_insert_tick_ms{0u};
+    std::atomic<bool> lead_item_ever_audible{true};
+    std::atomic<std::uint64_t> lead_tap_prepare_tick_ms{0u};
+    std::atomic<std::uint64_t> lead_tap_first_process_tick_ms{0u};
+    std::atomic<std::uint64_t> lead_tap_last_audible_tick_ms{0u};
+    std::atomic<float> lead_tap_last_peak{0.0f};
 
     // Native FigPlayerOverlap progress tracking & lifetime protection
     // (updated on worker/playback threads, never on the WASAPI audio thread).
@@ -824,6 +834,10 @@ void tap_cb_prepare(void* tap, std::int64_t max_frames, const CoreAudioASBD* fmt
             } catch (...) {}
         }
         ctx->prepared.store(true, std::memory_order_release);
+        if (!g_avcf.lead_item_ever_audible.load(std::memory_order_acquire) &&
+            g_avcf.active_overlap_start_tick_ms.load(std::memory_order_acquire) == 0u) {
+            g_avcf.lead_tap_prepare_tick_ms.store(GetTickCount64(), std::memory_order_release);
+        }
     } catch (...) {
         ctx->prepared.store(false, std::memory_order_release);
     }
@@ -951,6 +965,37 @@ void tap_process_buffers(
 
     const std::uint64_t frames = static_cast<std::uint64_t>(frames_out);
     ctx->ever_processed.store(true, std::memory_order_release);
+
+    // Point A Dual-Point Silent-Start Oracle telemetry (runs ONLY until the track is confirmed audible at WASAPI,
+    // so zero extra audio-thread work for 99.9% of every song!).
+    if (!g_avcf.lead_item_ever_audible.load(std::memory_order_acquire) &&
+        g_avcf.active_overlap_start_tick_ms.load(std::memory_order_acquire) == 0u) {
+        const std::uint64_t now_tap_ms = GetTickCount64();
+        const std::uint64_t insert_ms = g_avcf.lead_item_insert_tick_ms.load(std::memory_order_acquire);
+        if (insert_ms > 0u && g_avcf.lead_tap_first_process_tick_ms.load(std::memory_order_relaxed) < insert_ms) {
+            g_avcf.lead_tap_first_process_tick_ms.store(now_tap_ms, std::memory_order_release);
+        }
+        float tap_pk = 0.0f;
+        if (ctx->is_float && ctx->bits_per_channel == 32u) {
+            const std::uint32_t scan_bufs = std::min<std::uint32_t>(nbufs, 2u);
+            for (std::uint32_t b = 0u; b < scan_bufs; ++b) {
+                const auto* sdata = reinterpret_cast<const float*>(buffers[b].mData);
+                const std::uint32_t scount = buffers[b].mDataByteSize / sizeof(float);
+                if (!sdata || scount == 0u) continue;
+                for (std::uint32_t i = 0u; i < scount; i += 4u) {
+                    const float v = std::abs(sdata[i]);
+                    if (std::isfinite(v) && v > tap_pk) {
+                        tap_pk = v;
+                    }
+                }
+            }
+        }
+        g_avcf.lead_tap_last_peak.store(tap_pk, std::memory_order_relaxed);
+        if (tap_pk >= 0.002f) {
+            g_avcf.lead_tap_last_audible_tick_ms.store(now_tap_ms, std::memory_order_release);
+        }
+    }
+
     if (!ctx->logged_first_process) {
         ctx->logged_first_process = true;
         g_avcf.volume_reassert_pending.store(true, std::memory_order_release);
@@ -1796,9 +1841,48 @@ void* hooked_queue_player_create(void* allocator, void* items_cfarray, void* opt
 std::int32_t hooked_queue_player_insert_item(void* queue_player, void* item, void* after_item) {
     const auto orig = reinterpret_cast<AvcfResolvedSymbols::QueuePlayerInsertItemFn>(
         g_avcf.orig_queue_player_insert_item.load(std::memory_order_acquire));
+    const bool active = g_avcf.hook_active.load(std::memory_order_acquire);
+
+    // Layer 1 Zero-Cut Preventive Rate-Edge:
+    // On Apple Music Windows 1.1795+, inserting a lead item into an empty queue while player rate is
+    // ALREADY 1.0 causes CoreMedia's WMF audio gate to start muted (no 0 -> 1 rising edge).
+    // Dropping rate to 0.0 BEFORE InsertItem (when queue is empty: 0 ms of audio interrupted!) and
+    // restoring saved_rate right AFTER InsertItem delivers a clean 0 -> 1 edge before TAP_PREPARE.
+    bool conditioned_rate_edge = false;
+    float conditioned_saved_rate = 0.0f;
+    if (active && queue_player && after_item == nullptr &&
+        g_avcf.active_overlap_start_tick_ms.load(std::memory_order_acquire) == 0u) {
+        const std::uint32_t pre_depth = query_queue_depth(queue_player);
+        if (pre_depth == 0u) {
+            float cur_r = g_avcf.last_player_rate.load(std::memory_order_relaxed);
+            if (g_avcf.syms.player_get_rate) {
+                const float live_r = g_avcf.syms.player_get_rate(queue_player);
+                if (std::isfinite(live_r) && live_r >= 0.0f && live_r <= 4.0f) {
+                    cur_r = live_r;
+                }
+            }
+            const auto orig_set_rate = reinterpret_cast<AvcfResolvedSymbols::PlayerSetRateFn>(
+                g_avcf.orig_player_set_rate.load(std::memory_order_acquire));
+            if (orig_set_rate && cur_r > 0.01f) {
+                orig_set_rate(queue_player, 0.0f);
+                conditioned_rate_edge = true;
+                conditioned_saved_rate = cur_r;
+            }
+        }
+    }
+
     const std::int32_t status = orig ? orig(queue_player, item, after_item) : -1;
 
-    if (g_avcf.hook_active.load(std::memory_order_acquire)) {
+    if (conditioned_rate_edge && queue_player) {
+        const auto orig_set_rate = reinterpret_cast<AvcfResolvedSymbols::PlayerSetRateFn>(
+            g_avcf.orig_player_set_rate.load(std::memory_order_acquire));
+        if (orig_set_rate) {
+            orig_set_rate(queue_player, conditioned_saved_rate);
+            g_avcf.last_player_rate.store(conditioned_saved_rate, std::memory_order_relaxed);
+        }
+    }
+
+    if (active) {
         g_avcf.hook_event_count.fetch_add(1u, std::memory_order_relaxed);
         if (queue_player) {
             set_retained_queue_player(queue_player);
@@ -1806,6 +1890,14 @@ std::int32_t hooked_queue_player_insert_item(void* queue_player, void* item, voi
         const std::uint32_t depth = query_queue_depth(queue_player);
         g_avcf.queue_depth.store(depth, std::memory_order_relaxed);
         if (depth == 1u) {
+            const std::uint64_t now_tick = GetTickCount64();
+            g_avcf.lead_item_ever_audible.store(false, std::memory_order_release);
+            g_avcf.lead_tap_prepare_tick_ms.store(0u, std::memory_order_relaxed);
+            g_avcf.lead_tap_first_process_tick_ms.store(0u, std::memory_order_relaxed);
+            g_avcf.lead_tap_last_audible_tick_ms.store(0u, std::memory_order_relaxed);
+            g_avcf.lead_tap_last_peak.store(0.0f, std::memory_order_relaxed);
+            g_avcf.lead_item_insert_tick_ms.store(now_tick, std::memory_order_release);
+            g_avcf.lead_item_gen.fetch_add(1u, std::memory_order_acq_rel);
             g_avcf.volume_reassert_pending.store(true, std::memory_order_release);
         }
         const int can_ov = (depth >= 2u) ? query_can_overlap_pair(queue_player) : -1;
@@ -1819,6 +1911,9 @@ std::int32_t hooked_queue_player_insert_item(void* queue_player, void* item, voi
             << " queue_depth=" << depth
             << " supports_ov=" << supp_ov
             << " can_overlap=" << can_ov;
+        if (conditioned_rate_edge) {
+            oss << " PREVENT_SILENT_START_RATE_EDGE=" << std::fixed << std::setprecision(2) << conditioned_saved_rate;
+        }
         if (item) {
             oss << " [" << describe_item_times(item) << "]";
         }
@@ -1872,6 +1967,16 @@ void hooked_queue_player_advance_to_next(void* queue_player) {
             }
         }
         g_avcf.volume_reassert_pending.store(true, std::memory_order_release);
+        if (after_item != nullptr) {
+            const std::uint64_t now_tick = GetTickCount64();
+            g_avcf.lead_item_ever_audible.store(false, std::memory_order_release);
+            g_avcf.lead_tap_prepare_tick_ms.store(0u, std::memory_order_relaxed);
+            g_avcf.lead_tap_first_process_tick_ms.store(0u, std::memory_order_relaxed);
+            g_avcf.lead_tap_last_audible_tick_ms.store(0u, std::memory_order_relaxed);
+            g_avcf.lead_tap_last_peak.store(0.0f, std::memory_order_relaxed);
+            g_avcf.lead_item_insert_tick_ms.store(now_tick, std::memory_order_release);
+            g_avcf.lead_item_gen.fetch_add(1u, std::memory_order_acq_rel);
+        }
         const std::uint32_t depth = query_queue_depth(queue_player);
         g_avcf.queue_depth.store(depth, std::memory_order_relaxed);
 
@@ -3643,6 +3748,15 @@ bool AvcfOverlapController::enforce_player_volume(bool force_nudge) noexcept {
         return false;
     }
 
+    // Coalesce rapid duplicate volume reassert calls within 120 ms so startup stays clean.
+    const std::uint64_t now_vol_ms = GetTickCount64();
+    const std::uint64_t prev_vol_ms = g_avcf.last_volume_enforced_tick_ms.load(std::memory_order_relaxed);
+    if (prev_vol_ms > 0u && now_vol_ms >= prev_vol_ms && (now_vol_ms - prev_vol_ms) < 120u &&
+        cur_v >= 0.0f && std::abs(cur_v - target_v) < 0.005f) {
+        return false;
+    }
+    g_avcf.last_volume_enforced_tick_ms.store(now_vol_ms, std::memory_order_relaxed);
+
     if (force_nudge) {
         // Imperceptible 0.001f cache-bust nudge forces CoreMedia to re-push volume into WMF's audio sink
         // instead of short-circuiting "vol == cached_vol" while the fresh WMF sink blasts at 100%!
@@ -3662,7 +3776,35 @@ bool AvcfOverlapController::enforce_player_volume(bool force_nudge) noexcept {
     return true;
 }
 
-bool AvcfOverlapController::wakeup_silent_start(double seek_target_sec) {
+AvcfSilentStartTelemetry AvcfOverlapController::silent_start_telemetry() const noexcept {
+    AvcfSilentStartTelemetry t{};
+    t.lead_item_gen = g_avcf.lead_item_gen.load(std::memory_order_acquire);
+    t.lead_item_insert_tick_ms = g_avcf.lead_item_insert_tick_ms.load(std::memory_order_acquire);
+    t.tap_prepare_tick_ms = g_avcf.lead_tap_prepare_tick_ms.load(std::memory_order_acquire);
+    t.tap_first_process_tick_ms = g_avcf.lead_tap_first_process_tick_ms.load(std::memory_order_acquire);
+    t.tap_last_audible_tick_ms = g_avcf.lead_tap_last_audible_tick_ms.load(std::memory_order_acquire);
+    t.tap_last_peak = g_avcf.lead_tap_last_peak.load(std::memory_order_relaxed);
+    t.overlap_active = (g_avcf.active_overlap_start_tick_ms.load(std::memory_order_acquire) != 0u);
+    t.player_rate = get_player_rate();
+    return t;
+}
+
+bool AvcfOverlapController::is_lead_item_audible() const noexcept {
+    return g_avcf.lead_item_ever_audible.load(std::memory_order_acquire);
+}
+
+void AvcfOverlapController::notify_lead_item_audible() noexcept {
+    g_avcf.lead_item_ever_audible.store(true, std::memory_order_release);
+}
+
+void AvcfOverlapController::log_probe_line(const std::string& line) const noexcept {
+    if (!is_installed()) return;
+    try {
+        g_avcf.logger.enqueue(line);
+    } catch (...) {}
+}
+
+bool AvcfOverlapController::wakeup_silent_start(double seek_target_sec, bool allow_seek) {
     if (!is_installed()) return false;
     if (g_avcf.active_overlap_start_tick_ms.load(std::memory_order_acquire) != 0u) {
         return false;
@@ -3684,20 +3826,21 @@ bool AvcfOverlapController::wakeup_silent_start(double seek_target_sec) {
         resume_rate = 1.0f;
     }
 
-    // Direct CoreMedia pause -> flush -> seek(0) -> resume cycle inside AMPLibraryAgent.exe!
-    // Works reliably on Apple Music 1.1795+ where Windows SMTC TryChangePlaybackPositionAsync is ignored.
+    // Attempt 1 (allow_seek == false): Zero-Seek 25 ms rate-edge kick (no Seek(0), no TAP_REPREPARE cut!).
+    // Attempt 2 (allow_seek == true): Last-resort fallback only if still 100% silent after Attempt 1.
     set_rate_fn(player, 0.0f);
-    std::this_thread::sleep_for(std::chrono::milliseconds(90));
+    std::this_thread::sleep_for(std::chrono::milliseconds(allow_seek ? 60 : 25));
 
     bool seeked = false;
-    if (std::isfinite(seek_target_sec) && seek_target_sec >= 0.0 && g_avcf.syms.item_seek_to_time_with_tolerance) {
+    if (allow_seek && std::isfinite(seek_target_sec) && seek_target_sec >= 0.0 &&
+        g_avcf.syms.item_seek_to_time_with_tolerance) {
         CfGuard item_guard(copy_current_item_retained(player));
         if (item_guard.ptr) {
             const CMTime target = make_cmtime_seconds(seek_target_sec, 600);
             const CMTime zero = make_cmtime_seconds(0.0, 600);
             g_avcf.syms.item_seek_to_time_with_tolerance(item_guard.ptr, target, zero, zero);
             seeked = true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
     }
 
@@ -3708,6 +3851,7 @@ bool AvcfOverlapController::wakeup_silent_start(double seek_target_sec) {
     try {
         std::ostringstream oss;
         oss << "CTRL silent_start_wakeup player=" << format_ptr(player)
+            << " mode=" << (allow_seek ? "seek-fallback" : "zero-seek-pulse")
             << " seek=" << std::fixed << std::setprecision(2) << seek_target_sec
             << "s seeked=" << (seeked ? "1" : "0")
             << " resume_rate=" << resume_rate;

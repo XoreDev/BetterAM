@@ -18,7 +18,7 @@
 namespace betteram::runtime {
 
 inline constexpr std::uint32_t kAudioShmMagic = 0x43414431u; // "CAD1"
-inline constexpr std::uint32_t kAudioShmVersion = 13u;
+inline constexpr std::uint32_t kAudioShmVersion = 14u;
 inline constexpr std::size_t kEqBandCount = 10u;
 
 inline constexpr std::array<double, kEqBandCount> kStandardEqFreqsHz = {
@@ -274,6 +274,9 @@ struct alignas(64) AudioTelemetryShm {
     double avcf_clock_dur_sec;                           // Exact AVCFPlayerItemGetDuration() in seconds
     float avcf_clock_rate;                               // Exact AVCFPlayerGetRate() (0.0 paused, >0 playing)
     std::int64_t avcf_clock_qpc_us;                      // System-wide QueryPerformanceCounter() microseconds
+
+    // --- SHM v14: In-Process Silent-Start Oracle Telemetry ---
+    std::atomic<std::uint32_t> in_process_silent_rescues; // Count of Layer 2 in-process wakeups in AMPLibraryAgent
 };
 
 [[nodiscard]] inline std::int64_t qpc_now_microseconds() noexcept {
@@ -505,6 +508,7 @@ public:
             view_->avcf_clock_dur_sec = 0.0;
             view_->avcf_clock_rate = 0.0f;
             view_->avcf_clock_qpc_us = 0;
+            view_->in_process_silent_rescues.store(0u, std::memory_order_release);
         }
         return true;
     }

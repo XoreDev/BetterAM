@@ -5,6 +5,7 @@
 #include "betteram/core/mixtape_recorder.hpp"
 #include "betteram/core/neural_sing_engine.hpp"
 #include "betteram/core/playback_effects_dsp.hpp"
+#include "betteram/core/silent_start_oracle.hpp"
 #include "betteram/core/sinc_deglitcher.hpp"
 #include "runtime/avcf_overlap_hook.hpp"
 #include "win/karaoke_mic_studio.hpp"
@@ -911,6 +912,10 @@ struct GlobalAudioEngineState {
     std::uint32_t last_seen_action_seq{0};
     std::uint64_t last_enforced_wasapi_init_gen{0};
     std::uint64_t pending_volume_reassert_at_ms{0};
+    // Point B Dual-Point Silent-Start Oracle telemetry (lock-free from WASAPI audio thread)
+    std::atomic<std::uint64_t> last_nonzero_wasapi_pcm_tick_ms{0u};
+    std::atomic<std::uint64_t> last_silent_wasapi_flag_tick_ms{0u};
+    betteram::core::SilentStartOracle silent_start_oracle;
     float cached_avcf_rate{1.0f};
     bool meta_a_populated{false};
     bool meta_b_populated{false};
@@ -1332,8 +1337,11 @@ HRESULT STDMETHODCALLTYPE hooked_release_buffer(IAudioRenderClient* self, UINT32
     const bool mic_enabled_now = shm && (shm->sing_mic_enabled.load(std::memory_order_acquire) != 0u);
     const std::uint64_t now_ms = GetTickCount64();
     const bool rate_bridge_needs_audio = g_audio.rate_bridge.is_armed_or_active(now_ms);
-    if (input_is_silent && !rate_bridge_needs_audio && g_audio.hook_active.load(std::memory_order_acquire)) {
-        g_audio.neural_sing.notify_silence_or_pause();
+    if (input_is_silent) {
+        g_audio.last_silent_wasapi_flag_tick_ms.store(now_ms, std::memory_order_release);
+        if (!rate_bridge_needs_audio && g_audio.hook_active.load(std::memory_order_acquire)) {
+            g_audio.neural_sing.notify_silence_or_pause();
+        }
     }
 
     if (g_audio.hook_active.load(std::memory_order_acquire) &&
@@ -1981,6 +1989,12 @@ HRESULT STDMETHODCALLTYPE hooked_release_buffer(IAudioRenderClient* self, UINT32
                     std::chrono::steady_clock::now() - t0).count());
 
             if (shm) {
+                const float pre_max_pk = std::max(pre_pl, pre_pr);
+                if (!input_is_silent && pre_max_pk >= 0.0003f) {
+                    g_audio.last_nonzero_wasapi_pcm_tick_ms.store(now_ms, std::memory_order_release);
+                } else if (pre_max_pk < 0.0001f) {
+                    g_audio.last_silent_wasapi_flag_tick_ms.store(now_ms, std::memory_order_release);
+                }
                 if (is_deck_b_stream) {
                     if (dual_dj_active) {
                         shm->deck_b_level.store(
@@ -2940,16 +2954,91 @@ void LiveAudioHook::sync_avcf_controls(AvcfOverlapController& avcf, bool db_auto
         shm->applied_playback_rate.store(1.0f, std::memory_order_release);
     }
 
-    // Handle one-shot direct CoreMedia actions from AppleMusic.exe (code 101 = native Silent-Start Wakeup).
+    // Layer 2 In-Process Dual-Point Silent-Start Oracle (authoritative inside AMPLibraryAgent.exe):
+    // Compares CoreMedia AudioTap decoded PCM (Point A) against WASAPI ReleaseBuffer output (Point B)
+    // with zero IPC lag, strict item_ever_audible latching, and zero-seek Attempt 1 recovery!
+    if (has_qp) {
+        const auto st = avcf.silent_start_telemetry();
+        betteram::core::SilentStartOracleInput oin{};
+        oin.now_ms = now_ms;
+        oin.lead_item_gen = st.lead_item_gen;
+        oin.lead_item_insert_tick_ms = st.lead_item_insert_tick_ms;
+        oin.tap_prepare_tick_ms = st.tap_prepare_tick_ms;
+        oin.tap_first_process_tick_ms = st.tap_first_process_tick_ms;
+        oin.tap_last_audible_tick_ms = st.tap_last_audible_tick_ms;
+        oin.tap_last_peak = st.tap_last_peak;
+        oin.wasapi_last_nonzero_tick_ms = g_audio.last_nonzero_wasapi_pcm_tick_ms.load(std::memory_order_acquire);
+        oin.wasapi_stream_active = (shm->wasapi_stream_active.load(std::memory_order_acquire) != 0u);
+        oin.overlap_active = st.overlap_active || g_audio.native_overlap_active.load(std::memory_order_acquire);
+        oin.player_rate = st.player_rate;
+
+        if (!g_audio.silent_start_oracle.item_ever_audible() &&
+            st.lead_item_gen > 0u && st.lead_item_insert_tick_ms > 0u &&
+            st.tap_first_process_tick_ms < st.lead_item_insert_tick_ms) {
+            double c_pos = 0.0;
+            double c_dur = 0.0;
+            float c_rate = 0.0f;
+            if (avcf.read_live_playback_clock(c_pos, c_dur, c_rate)) {
+                oin.player_clock_valid = true;
+                oin.player_pos_sec = c_pos;
+                oin.player_rate = c_rate;
+            }
+        }
+
+        const auto decision = g_audio.silent_start_oracle.evaluate(oin);
+        if (decision.latched_audible_now) {
+            avcf.notify_lead_item_audible();
+        } else if (decision.action != betteram::core::SilentStartAction::None) {
+            // Final atomic race guard right before SetRate(0): abort with 0 ms cut if audio just arrived!
+            const std::uint64_t latest_nz =
+                g_audio.last_nonzero_wasapi_pcm_tick_ms.load(std::memory_order_acquire);
+            if (!g_audio.silent_start_oracle.confirm_still_silent(latest_nz)) {
+                avcf.notify_lead_item_audible();
+            } else {
+                const bool allow_seek = (decision.action == betteram::core::SilentStartAction::SeekFallbackWakeup);
+                const std::uint64_t since_ins = (now_ms >= st.lead_item_insert_tick_ms)
+                    ? (now_ms - st.lead_item_insert_tick_ms) : 0u;
+                const std::uint64_t since_tap = (st.tap_first_process_tick_ms >= st.lead_item_insert_tick_ms &&
+                                                 now_ms >= st.tap_first_process_tick_ms)
+                    ? (now_ms - st.tap_first_process_tick_ms) : 0u;
+                const std::uint64_t last_sil =
+                    g_audio.last_silent_wasapi_flag_tick_ms.load(std::memory_order_acquire);
+                const bool saw_sil_flag = (last_sil >= st.lead_item_insert_tick_ms);
+                try {
+                    std::ostringstream oss;
+                    oss << "SILENT_GATE_ORACLE_TRIGGER gen=" << st.lead_item_gen
+                        << " attempt=" << decision.attempt_number
+                        << " reason=" << (decision.reason == betteram::core::SilentStartReason::TapVsWasapiGate
+                                              ? "tap_vs_wasapi" : "clock_stalled")
+                        << " tap_peak=" << std::fixed << std::setprecision(4) << st.tap_last_peak
+                        << " since_insert_ms=" << since_ins
+                        << " since_tap_ms=" << since_tap
+                        << " cur_pos_s=" << std::setprecision(2) << oin.player_pos_sec
+                        << " wasapi_active=" << (oin.wasapi_stream_active ? "1" : "0")
+                        << " wasapi_silent_flag=" << (saw_sil_flag ? "1" : "0");
+                    avcf.log_probe_line(oss.str());
+                } catch (...) {}
+
+                if (avcf.wakeup_silent_start(0.0, allow_seek)) {
+                    shm->in_process_silent_rescues.fetch_add(1u, std::memory_order_relaxed);
+                    g_audio.pending_volume_reassert_at_ms = now_ms + 280u;
+                }
+            }
+        }
+    }
+
+    // Handle one-shot direct CoreMedia actions from AppleMusic.exe (code 101 = guarded external fallback).
     const std::uint32_t act_seq = shm->pending_action_seq.load(std::memory_order_acquire);
     if (act_seq != g_audio.last_seen_action_seq) {
         g_audio.last_seen_action_seq = act_seq;
         const std::uint32_t act_code = shm->pending_action_code.load(std::memory_order_acquire);
         if (act_code == 101u && has_qp) {
-            const float target_s = shm->pending_seek_target_sec.load(std::memory_order_acquire);
-            const double seek_s = (std::isfinite(target_s) && target_s >= 0.0f) ? static_cast<double>(target_s) : 0.0;
-            static_cast<void>(avcf.wakeup_silent_start(seek_s));
-            g_audio.pending_volume_reassert_at_ms = now_ms + 280u;
+            const std::uint64_t latest_nz =
+                g_audio.last_nonzero_wasapi_pcm_tick_ms.load(std::memory_order_acquire);
+            if (g_audio.silent_start_oracle.confirm_still_silent(latest_nz)) {
+                static_cast<void>(avcf.wakeup_silent_start(0.0, /*allow_seek=*/false));
+                g_audio.pending_volume_reassert_at_ms = now_ms + 280u;
+            }
         }
     }
 

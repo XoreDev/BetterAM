@@ -2199,7 +2199,8 @@ void runtime_worker_main_inner() {
             const bool fast_poll = poll_shm.get() && (
                 poll_shm.get()->avcf_overlap_in_progress.load(std::memory_order_relaxed) != 0u ||
                 poll_shm.get()->desktop_lyrics_enabled.load(std::memory_order_relaxed) != 0u);
-            std::this_thread::sleep_for(std::chrono::milliseconds(fast_poll ? 15 : 40));
+            const bool silent_watch_fast = !fast_poll && !avcf_hook.is_lead_item_audible();
+            std::this_thread::sleep_for(std::chrono::milliseconds(fast_poll ? 15 : (silent_watch_fast ? 20 : 40)));
             ++db_poll_tick;
         }
         audio_dev_watcher.stop();

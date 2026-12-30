@@ -336,6 +336,17 @@ struct AvcfProbeSnapshot {
     std::uint64_t hook_event_count{0};
 };
 
+struct AvcfSilentStartTelemetry {
+    std::uint64_t lead_item_gen{0u};
+    std::uint64_t lead_item_insert_tick_ms{0u};
+    std::uint64_t tap_prepare_tick_ms{0u};
+    std::uint64_t tap_first_process_tick_ms{0u};
+    std::uint64_t tap_last_audible_tick_ms{0u};
+    float tap_last_peak{0.0f};
+    bool overlap_active{false};
+    float player_rate{0.0f};
+};
+
 // Phase 0 empirical probe & Phase 2 native AVFoundationCF / FigPlayerOverlap controller.
 // Runs inside AMPLibraryAgent.exe:
 //  - Dynamically resolves AVFoundationCF.dll, CoreMedia.dll, and CoreFoundation.dll exports.
@@ -409,9 +420,16 @@ public:
     [[nodiscard]] float get_player_rate() const noexcept;
 
     // Directly wakes up a silent-start stalled CoreMedia/WMF pipeline inside AMPLibraryAgent.exe:
-    // AVCFPlayerSetRate(0) -> brief flush -> optional seek to seek_target_sec -> AVCFPlayerSetRate(resume_rate)
-    // + volume re-enforcement. Bypasses Windows SMTC seeks ignored by Apple Music 1.1795+.
-    [[nodiscard]] bool wakeup_silent_start(double seek_target_sec = 0.0);
+    // - allow_seek == false (Attempt 1): zero-seek 25 ms rate-edge kick (SetRate(0) -> 25ms -> SetRate(rate)),
+    //   opening CoreMedia's WMF audio gate with ZERO Seek(0) and ZERO delayed TAP_REPREPARE cut!
+    // - allow_seek == true (Attempt 2 last-resort fallback): SetRate(0) -> 60ms -> Seek -> 20ms -> SetRate(rate).
+    [[nodiscard]] bool wakeup_silent_start(double seek_target_sec = 0.0, bool allow_seek = false);
+
+    // Lock-free dual-point telemetry for the in-process Silent-Start Oracle inside AMPLibraryAgent.exe.
+    [[nodiscard]] AvcfSilentStartTelemetry silent_start_telemetry() const noexcept;
+    [[nodiscard]] bool is_lead_item_audible() const noexcept;
+    void notify_lead_item_audible() noexcept;
+    void log_probe_line(const std::string& line) const noexcept;
 
     // Queries or re-enforces Apple Music's in-app AVCFPlayer volume across track/WASAPI transitions
     // (fixes the Windows Apple Music bug where the next track blasts at 100% ignoring the volume slider).

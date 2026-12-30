@@ -1,4 +1,5 @@
 #include "betteram/core/playback_effects_dsp.hpp"
+#include "betteram/core/silent_start_oracle.hpp"
 #include "test_framework.hpp"
 
 #include <algorithm>
@@ -413,6 +414,161 @@ BETTERAM_TEST(click_free_toggle_and_multirate_multichannel_safety) {
             BETTERAM_CHECK(std::isfinite(s));
             BETTERAM_CHECK(std::abs(s) < 1.0f);
         }
+    }
+}
+
+BETTERAM_TEST(silent_start_oracle_zero_false_positives_and_fast_detection) {
+    // 1. Normal streaming load (1,200 ms before TAP_FIRST_PROCESS, clock at 0.0s): 0 triggers!
+    {
+        SilentStartOracle oracle;
+        SilentStartOracleInput in{};
+        in.lead_item_gen = 1u;
+        in.lead_item_insert_tick_ms = 1000u;
+        in.wasapi_last_nonzero_tick_ms = 500u; // Stale audio from previous song!
+        in.wasapi_stream_active = true;
+        in.player_clock_valid = true;
+        in.player_pos_sec = 0.0;
+        in.player_rate = 1.0f;
+
+        for (std::uint64_t t = 1000u; t <= 2200u; t += 20u) {
+            in.now_ms = t;
+            const auto d = oracle.evaluate(in);
+            BETTERAM_CHECK(d.action == SilentStartAction::None);
+        }
+        // Now audio arrives cleanly at t=2240ms
+        in.now_ms = 2240u;
+        in.tap_first_process_tick_ms = 2220u;
+        in.tap_last_audible_tick_ms = 2220u;
+        in.tap_last_peak = 0.35f;
+        in.wasapi_last_nonzero_tick_ms = 2240u;
+        const auto d_aud = oracle.evaluate(in);
+        BETTERAM_CHECK(d_aud.action == SilentStartAction::None);
+        BETTERAM_CHECK(d_aud.latched_audible_now);
+        BETTERAM_CHECK(oracle.item_ever_audible());
+    }
+
+    // 2. Quiet acoustic intro (3,000 ms with tap open and tap_peak == 0.0005): 0 triggers!
+    {
+        SilentStartOracle oracle;
+        SilentStartOracleInput in{};
+        in.lead_item_gen = 2u;
+        in.lead_item_insert_tick_ms = 10000u;
+        in.tap_prepare_tick_ms = 10200u;
+        in.tap_first_process_tick_ms = 10220u;
+        in.tap_last_audible_tick_ms = 0u;
+        in.tap_last_peak = 0.0005f;
+        in.wasapi_last_nonzero_tick_ms = 9000u;
+        in.wasapi_stream_active = true;
+        in.player_clock_valid = true;
+        in.player_rate = 1.0f;
+
+        for (std::uint64_t t = 10220u; t <= 13220u; t += 40u) {
+            in.now_ms = t;
+            in.player_pos_sec = static_cast<double>(t - 10220u) / 1000.0;
+            const auto d = oracle.evaluate(in);
+            BETTERAM_CHECK(d.action == SilentStartAction::None);
+        }
+    }
+
+    // 3. Mid-song pause / buffering / ABR switch after item_ever_audible == true: 0 triggers!
+    {
+        SilentStartOracle oracle;
+        SilentStartOracleInput in{};
+        in.lead_item_gen = 3u;
+        in.lead_item_insert_tick_ms = 20000u;
+        in.tap_first_process_tick_ms = 20300u;
+        in.tap_last_audible_tick_ms = 20300u;
+        in.tap_last_peak = 0.5f;
+        in.wasapi_last_nonzero_tick_ms = 20320u;
+        in.player_rate = 1.0f;
+        in.now_ms = 20340u;
+        BETTERAM_CHECK(oracle.evaluate(in).latched_audible_now);
+
+        // Simulate mid-song silence + tap peak without new WASAPI audio for 2 seconds
+        for (std::uint64_t t = 30000u; t <= 32000u; t += 40u) {
+            in.now_ms = t;
+            in.tap_last_audible_tick_ms = t;
+            in.tap_last_peak = 0.4f;
+            in.wasapi_last_nonzero_tick_ms = 20320u;
+            const auto d = oracle.evaluate(in);
+            BETTERAM_CHECK(d.action == SilentStartAction::None);
+        }
+    }
+
+    // 4. Real silent-start mute-gate bug (tap_peak == 0.25 while WASAPI silent): triggers ZeroSeekRatePulse at 120ms!
+    {
+        SilentStartOracle oracle;
+        SilentStartOracleInput in{};
+        in.lead_item_gen = 4u;
+        in.lead_item_insert_tick_ms = 40000u;
+        in.tap_prepare_tick_ms = 40300u;
+        in.tap_first_process_tick_ms = 40320u;
+        in.tap_last_peak = 0.25f;
+        in.wasapi_last_nonzero_tick_ms = 39000u;
+        in.wasapi_stream_active = true;
+        in.player_rate = 1.0f;
+
+        SilentStartOracleDecision triggered{};
+        std::uint64_t trigger_t = 0u;
+        for (std::uint64_t t = 40320u; t <= 41000u; t += 20u) {
+            in.now_ms = t;
+            in.tap_last_audible_tick_ms = t;
+            const auto d = oracle.evaluate(in);
+            if (d.action != SilentStartAction::None) {
+                triggered = d;
+                trigger_t = t;
+                break;
+            }
+        }
+        BETTERAM_CHECK(triggered.action == SilentStartAction::ZeroSeekRatePulse);
+        BETTERAM_CHECK(triggered.reason == SilentStartReason::TapVsWasapiGate);
+        BETTERAM_CHECK_EQ(triggered.attempt_number, 1u);
+        BETTERAM_CHECK_EQ(trigger_t, 40740u); // Exact 420 ms hold above cold pre-roll!
+
+        // 5. Final atomic race guard: if WASAPI audio arrives right before SetRate(0), abort cleanly!
+        BETTERAM_CHECK(!oracle.confirm_still_silent(40745u));
+        BETTERAM_CHECK(oracle.item_ever_audible());
+    }
+
+    // 6. Stalled tap (clock advances > 0.35s, tap never opened): Attempt 1 zero-seek -> Attempt 2 seek fallback after 900ms!
+    {
+        SilentStartOracle oracle;
+        SilentStartOracleInput in{};
+        in.lead_item_gen = 5u;
+        in.lead_item_insert_tick_ms = 50000u;
+        in.tap_first_process_tick_ms = 0u;
+        in.wasapi_last_nonzero_tick_ms = 49000u;
+        in.player_clock_valid = true;
+        in.player_rate = 1.0f;
+
+        SilentStartOracleDecision d1{};
+        for (std::uint64_t t = 50100u; t <= 52000u; t += 20u) {
+            in.now_ms = t;
+            in.player_pos_sec = static_cast<double>(t - 50000u) / 1000.0;
+            const auto d = oracle.evaluate(in);
+            if (d.action != SilentStartAction::None) {
+                d1 = d;
+                break;
+            }
+        }
+        BETTERAM_CHECK(d1.action == SilentStartAction::ZeroSeekRatePulse);
+        BETTERAM_CHECK(d1.reason == SilentStartReason::ClockStalledNoAudio);
+        BETTERAM_CHECK_EQ(d1.attempt_number, 1u);
+        BETTERAM_CHECK(oracle.confirm_still_silent(49000u));
+
+        // Still silent -> Attempt 2 escalates to SeekFallbackWakeup after 900ms cooldown + 650ms hold
+        SilentStartOracleDecision d2{};
+        for (std::uint64_t t = 50800u; t <= 54000u; t += 20u) {
+            in.now_ms = t;
+            in.player_pos_sec = static_cast<double>(t - 50000u) / 1000.0;
+            const auto d = oracle.evaluate(in);
+            if (d.action != SilentStartAction::None) {
+                d2 = d;
+                break;
+            }
+        }
+        BETTERAM_CHECK(d2.action == SilentStartAction::SeekFallbackWakeup);
+        BETTERAM_CHECK_EQ(d2.attempt_number, 2u);
     }
 }
 

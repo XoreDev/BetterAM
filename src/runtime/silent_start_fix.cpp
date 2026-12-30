@@ -261,6 +261,9 @@ struct SilentStartFix::Impl {
     std::chrono::steady_clock::time_point silent_since{};
     bool tracking_silence{false};
     std::chrono::steady_clock::time_point track_started_at{};
+    std::uint64_t track_started_tick_ms{0u};
+    std::chrono::steady_clock::time_point paused_since{};
+    std::uint32_t last_seen_in_proc_rescues{0u};
     std::chrono::steady_clock::time_point last_attempt_at{};
 
     // Native Dual-Deck BetterAM AutoMix plan sync state
@@ -1169,15 +1172,24 @@ struct SilentStartFix::Impl {
         std::int64_t pos_ticks,
         std::chrono::steady_clock::time_point now) {
         const bool was_track_change = (!last_track_key.empty() && !display_key.empty() && display_key != last_track_key);
+        const bool first_track = last_track_key.empty();
+        const bool resumed_after_long_pause =
+            (paused_since.time_since_epoch().count() > 0) &&
+            (std::chrono::duration_cast<std::chrono::milliseconds>(now - paused_since).count() >= 3000);
         last_track_key = display_key;
         cur_cache_key = cache_key;
         track_cache_saved = false;
         started_from_beginning = (pos_ticks < 25'000'000LL);
         start_pos_ticks = started_from_beginning ? 0LL : pos_ticks;
-        confirmed_audible = false;
-        attempts_on_track = 0;
-        tracking_silence = false;
-        track_started_at = now;
+        // Only arm silent-start detection on a real track change or fresh resume after a long pause
+        // (never re-arm on brief SMTC buffering/paused flickers or backward timeline jitter mid-song!).
+        if (was_track_change || first_track || resumed_after_long_pause) {
+            confirmed_audible = false;
+            attempts_on_track = 0;
+            tracking_silence = false;
+            track_started_at = now;
+            track_started_tick_ms = GetTickCount64();
+        }
         automix_prebloom_started = false;
         automix_skipped_this_track = false;
         tracking_outro_condition = false;
@@ -1809,6 +1821,9 @@ struct SilentStartFix::Impl {
                 if (now < self_seek_ignore_until) {
                     return;
                 }
+                if (was_playing) {
+                    paused_since = now;
+                }
                 was_playing = false;
                 tracking_silence = false;
                 fade_in_active = false;
@@ -1890,7 +1905,21 @@ struct SilentStartFix::Impl {
                 }
             }
 
-            // --- Root-Cause WASAPI Silent-Start Audio Fix (Always-On Built-In Bug Fix) ---
+            // Single-Owner Rule: when AMPLibraryAgent.exe has both LiveAudioHook + AvcfOverlapController
+            // attached, Layer 1 (preventive pre-play rate edge) + Layer 2 (in-process dual-point Tap vs
+            // WASAPI oracle) own silent-start handling exclusively with 0 ms IPC lag and zero false cuts.
+            if (const auto* s = shm.get();
+                s && s->engine_attached.load(std::memory_order_acquire) != 0u &&
+                s->avcf_native_overlap_active.load(std::memory_order_acquire) != 0u) {
+                const std::uint32_t in_proc = s->in_process_silent_rescues.load(std::memory_order_relaxed);
+                if (in_proc > last_seen_in_proc_rescues) {
+                    rescued.fetch_add(in_proc - last_seen_in_proc_rescues, std::memory_order_relaxed);
+                    last_seen_in_proc_rescues = in_proc;
+                }
+                return;
+            }
+
+            // --- Non-Attached Fallback WASAPI Silent-Start Audio Fix ---
             const bool mix_or_fade_active = fade_in_active || (shm.get() && (
                 shm.get()->avcf_overlap_in_progress.load(std::memory_order_acquire) != 0u ||
                 shm.get()->automix_phase.load(std::memory_order_acquire) != 0u));
@@ -1923,7 +1952,9 @@ struct SilentStartFix::Impl {
                 ? shm.get()->wasapi_start_tick_ms.load(std::memory_order_acquire)
                 : 0u;
             const bool wasapi_started_recently =
-                wasapi_running && wasapi_start_ms > 0u && now_tick_ms >= wasapi_start_ms &&
+                wasapi_running && wasapi_start_ms > 0u &&
+                wasapi_start_ms >= track_started_tick_ms &&
+                now_tick_ms >= wasapi_start_ms &&
                 (now_tick_ms - wasapi_start_ms) >= 300u;
 
             // Use real-time CoreMedia hardware clock (0 ms lag) alongside Windows SMTC pos_ticks
