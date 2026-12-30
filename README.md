@@ -62,7 +62,7 @@ Regular crossfade just fades one song down while the next one starts over it. **
 </td>
 <td width="50%" valign="top">
   <img src="docs/screenshots/sound-effects.png" alt="50+ live sound effects including Silent-Start Audio Fix, Warmth and Tone, Bass Boost, and Vocal Spotlight" /><br />
-  <b>50+ Live Sound Effects &amp; Bug Fixes.</b> Switch on <b>Slowed + Reverb</b>, <b>Nightcore</b>, <b>8D Audio</b>, <b>Vinyl Warmth</b>, <b>Sub-Bass Boost</b>, or <b>Dolby Atmos Volume Leveling</b> while a song is playing without pausing it. Also includes a 1-click <b>Silent-Start Fix</b> for Apple Music's bug where songs start muted until you pause or click the bar.
+  <b>50+ Live Sound Effects &amp; Automatic Audio Fixes.</b> Switch on <b>Slowed + Reverb</b>, <b>Nightcore</b>, <b>8D Audio</b>, <b>Vinyl Warmth</b>, <b>Sub-Bass Boost</b>, or <b>Dolby Atmos Volume Leveling</b> while a song is playing without pausing it. BetterAM also fixes Apple Music's Windows silent-start bug, audio dropouts, and track-transition volume resets automatically in the background.
 </td>
 </tr>
 </table>

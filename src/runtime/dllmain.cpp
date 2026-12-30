@@ -337,10 +337,12 @@ std::optional<std::string> winhttp_get_utf8(std::string_view url) {
 std::uint64_t load_effects_mask(betteram::core::StateStore& store) {
     std::uint64_t mask = 0ULL;
     for (const auto& meta : betteram::core::builtin_playback_effects()) {
-        const bool default_on = (meta.id == betteram::core::PlaybackEffectId::SilentStartFix);
+        if (meta.id == betteram::core::PlaybackEffectId::SilentStartFix) {
+            mask |= betteram::core::playback_effect_bit(meta.id);
+            continue;
+        }
         const auto val = store.get_setting("module." + meta.key);
-        const bool on = val.has_value() ? (*val == "enabled") : default_on;
-        if (on) {
+        if (val.has_value() && *val == "enabled") {
             mask |= betteram::core::playback_effect_bit(meta.id);
         }
     }
@@ -1834,7 +1836,7 @@ void runtime_worker_main_inner() {
         betteram::runtime::SilentStartFix silent_fix(root, [&xaml](const std::string& msg) { xaml.log_line(msg); });
         silent_fix_ptr.store(&silent_fix, std::memory_order_release);
         silent_fix.set_effects_mask(initial_mask);
-        silent_fix.set_enabled(betteram::core::has_playback_effect(initial_mask, betteram::core::PlaybackEffectId::SilentStartFix));
+        silent_fix.set_enabled(true);
         silent_fix.set_automix_enabled(betteram::core::has_playback_effect(initial_mask, betteram::core::PlaybackEffectId::Automix));
         silent_fix.set_skip_intros_enabled(betteram::core::has_playback_effect(initial_mask, betteram::core::PlaybackEffectId::SmartIntroSkip));
         silent_fix.set_sleep_timer_enabled(betteram::core::has_playback_effect(initial_mask, betteram::core::PlaybackEffectId::SleepFade));
@@ -1962,7 +1964,7 @@ void runtime_worker_main_inner() {
                 }
 
                 silent_fix.set_effects_mask(effective_mask);
-                silent_fix.set_enabled(betteram::core::has_playback_effect(effective_mask, betteram::core::PlaybackEffectId::SilentStartFix));
+                silent_fix.set_enabled(true);
                 silent_fix.set_automix_enabled(betteram::core::has_playback_effect(effective_mask, betteram::core::PlaybackEffectId::Automix));
                 silent_fix.set_skip_intros_enabled(betteram::core::has_playback_effect(effective_mask, betteram::core::PlaybackEffectId::SmartIntroSkip));
                 silent_fix.set_sleep_timer_enabled(betteram::core::has_playback_effect(effective_mask, betteram::core::PlaybackEffectId::SleepFade));

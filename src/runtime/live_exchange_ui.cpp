@@ -246,22 +246,9 @@ std::string tr_ui(std::string_view key, std::string_view fallback_en) {
 std::vector<ExchangeCatalogItem> build_builtin_exchange_items() {
     std::vector<ExchangeCatalogItem> items;
 
-    // 0. Essential Live Fix right at the very top of Playback & Effects (and featured in All)
-    const auto* fix_meta = betteram::core::find_playback_effect_meta(betteram::core::PlaybackEffectId::SilentStartFix);
-    items.push_back(ExchangeCatalogItem{
-        .id = "silent-start-fix",
-        .name = "Silent-Start Audio Fix",
-        .category = "feature",
-        .group = fix_meta ? fix_meta->group : "Playback & Timers",
-        .kind_label = "Bug Fix",
-        .description = "Fixes the bug where a song starts with no sound until you pause or click the progress bar. Automatically wakes the sound for you.",
-        .active_feedback = fix_meta ? fix_meta->active_feedback : "Silent-start watchdog armed",
-        .tag = "Essential Fix",
-        .effect_id = betteram::core::PlaybackEffectId::SilentStartFix,
-    });
-
-    // 0.5. Layout, Lyrics & Motion Features (Studio-level engines like AutoMix, BetterAM Sing, Atmos Leveler,
-    // and Night Volume live exclusively in Audio Studio & the Playbar Sing Popover — not duplicated here!)
+    // 0. Layout, Lyrics & Motion Features (Built-in bug fixes like Silent-Start Audio Fix and
+    // volume-reset protection run automatically with no toggle; Studio-level engines like AutoMix,
+    // BetterAM Sing, Atmos Leveler, and Night Volume live exclusively in Audio Studio & the Playbar Popover.)
     items.push_back(ExchangeCatalogItem{
         .id = "moveable-playbar",
         .name = "Moveable Playback Bar",
@@ -405,7 +392,7 @@ std::vector<ExchangeCatalogItem> build_builtin_exchange_items() {
         .name = "Cine Night Setup",
         .category = "bundle",
         .kind_label = "1-Click Bundle",
-        .description = "Applies the Cine dark theme with Silent-Start Audio Fix, AutoMix, and Animated Lyrics in one click.",
+        .description = "Applies the Cine dark theme with AutoMix and Animated Lyrics in one click.",
         .tag = "Popular",
         .theme_id = "cine",
         .dsp_id = "monitors-neutral",
@@ -416,7 +403,7 @@ std::vector<ExchangeCatalogItem> build_builtin_exchange_items() {
         .name = "Hip-Hop & Trap Bass Setup",
         .category = "bundle",
         .kind_label = "1-Click Bundle",
-        .description = "Pairs Pure OLED black theme with Deep Bass Boost, AutoMix, and Silent-Start Audio Fix.",
+        .description = "Pairs Pure OLED black theme with Deep Bass Boost and AutoMix.",
         .tag = "New",
         .theme_id = "pure-oled",
         .dsp_id = "eq-bass-boost",
@@ -427,7 +414,7 @@ std::vector<ExchangeCatalogItem> build_builtin_exchange_items() {
         .name = "Cozy Late-Night Study",
         .category = "bundle",
         .kind_label = "1-Click Bundle",
-        .description = "Combines Catppuccin (Dark) with Night Volume Control, Study & Focus Timer, and Silent-Start Audio Fix.",
+        .description = "Combines Catppuccin (Dark) with Night Volume Control and the Study & Focus Timer.",
         .tag = "New",
         .theme_id = "catppuccin",
         .dsp_id = "eq-vocal-clarity",
@@ -438,7 +425,7 @@ std::vector<ExchangeCatalogItem> build_builtin_exchange_items() {
         .name = "Tokyo Midnight Gaming",
         .category = "bundle",
         .kind_label = "1-Click Bundle",
-        .description = "Applies Tokyo Night (Dark) with Gaming Headset EQ, Skip Silent Intros, and Silent-Start Audio Fix.",
+        .description = "Applies Tokyo Night (Dark) with Gaming Headset EQ and Skip Silent Intros.",
         .theme_id = "tokyo-night",
         .dsp_id = "autoeq-gaming-headset",
         .default_scheme = betteram::core::ColorScheme::Dark,
@@ -448,7 +435,7 @@ std::vector<ExchangeCatalogItem> build_builtin_exchange_items() {
         .name = "Hi-Fi Audiophile Desk",
         .category = "bundle",
         .kind_label = "1-Click Bundle",
-        .description = "Applies Rack 01 (Dark) with Sennheiser HD 600 tuning, Lossless Quality Check, and Silent-Start Audio Fix.",
+        .description = "Applies Rack 01 (Dark) with Sennheiser HD 600 tuning and Lossless Quality Check.",
         .theme_id = "rack-01",
         .dsp_id = "autoeq-sennheiser-hd600",
         .default_scheme = betteram::core::ColorScheme::Dark,
@@ -886,8 +873,11 @@ struct LiveExchangeUi::Impl {
     }
 
     std::uint64_t compute_effects_mask() const {
-        std::uint64_t mask = 0ULL;
+        std::uint64_t mask = betteram::core::playback_effect_bit(betteram::core::PlaybackEffectId::SilentStartFix);
         for (const auto& fx : betteram::core::builtin_playback_effects()) {
+            if (fx.id == betteram::core::PlaybackEffectId::SilentStartFix) {
+                continue;
+            }
             if (is_feature_enabled(fx.key)) {
                 mask |= betteram::core::playback_effect_bit(fx.id);
             }
@@ -994,9 +984,12 @@ struct LiveExchangeUi::Impl {
         }
         for (const auto& fx : betteram::core::builtin_playback_effects()) {
             const std::string key(fx.key);
+            if (fx.id == betteram::core::PlaybackEffectId::SilentStartFix) {
+                enabled_features[key] = true;
+                continue;
+            }
             const auto v = cb.on_read_setting("module." + key);
-            const bool default_on = (fx.id == betteram::core::PlaybackEffectId::SilentStartFix);
-            enabled_features[key] = v.has_value() ? (*v == "enabled") : default_on;
+            enabled_features[key] = v.has_value() && (*v == "enabled");
         }
         // Load persisted BetterAM Sing Pro, Atmos Leveler, and Layout/Lyrics/Motion settings
         sing_karaoke_enabled = parse_bool_setting(cb.on_read_setting("audio.sing_karaoke_enabled"), false);
@@ -1249,15 +1242,6 @@ struct LiveExchangeUi::Impl {
         }
         if (item.id == "song-info-panel") {
             return "Corner Info HUD";
-        }
-        if (item.id == "silent-start-fix") {
-            if (cb.on_read_setting) {
-                const auto fixed = cb.on_read_setting("stats.silent_starts_fixed");
-                if (fixed && !fixed->empty() && *fixed != "0") {
-                    return "On (" + *fixed + " fixed)";
-                }
-            }
-            return "Watching";
         }
         if (item.id == "sleep-fade") {
             const std::int32_t rem = shm ? shm->sleep_timer_remaining_sec.load(std::memory_order_acquire) : -1;
@@ -6075,21 +6059,16 @@ struct LiveExchangeUi::Impl {
                 active_scheme = def;
                 active_dsp_id = did;
                 if (bid == "bundle-cine-night") {
-                    set_feature_enabled("silent-start-fix", true);
                     set_feature_enabled("automix", true);
                     set_feature_enabled("kinetic-lyrics", true);
                 } else if (bid == "bundle-hiphop-bass") {
-                    set_feature_enabled("silent-start-fix", true);
                     set_feature_enabled("automix", true);
                 } else if (bid == "bundle-cozy-study") {
-                    set_feature_enabled("silent-start-fix", true);
                     set_feature_enabled("late-night-whisper", true);
                     set_feature_enabled("focus-flow-timer", true);
                 } else if (bid == "bundle-tokyo-gaming") {
-                    set_feature_enabled("silent-start-fix", true);
                     set_feature_enabled("smart-intro-skip", true);
                 } else if (bid == "bundle-mastering-desk") {
-                    set_feature_enabled("silent-start-fix", true);
                     set_feature_enabled("signal-monitor", true);
                 } else if (bid == "bundle-sunday-vinyl") {
                     set_feature_enabled("paper-grain", true);
@@ -8032,7 +8011,6 @@ struct LiveExchangeUi::Impl {
 
         if (is_sound_effects) {
             append_grouped_settings_list(matched, [](const ExchangeCatalogItem& it) -> std::string {
-                if (it.id == "silent-start-fix") return "Essential Fix";
                 return it.group.empty() ? "General" : it.group;
             });
             return;
