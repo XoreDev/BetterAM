@@ -75,6 +75,8 @@ struct AvcfResolvedSymbols {
     using PlayerCopyCurrentItemFn = void* (*)(void* player);
     using PlayerSetRateFn = void (*)(void* player, float rate);
     using PlayerGetRateFn = float (*)(void* player);
+    using PlayerSetVolumeFn = void (*)(void* player, float volume);
+    using PlayerGetVolumeFn = float (*)(void* player);
     using PlayerCanOverlapBetweenItemsFn = std::uint8_t (*)(void* player, void* item_a, void* item_b);
     using PlayerGetSupportsAdvanceTimeFn = std::uint8_t (*)(void* player);
 
@@ -178,6 +180,8 @@ struct AvcfResolvedSymbols {
     PlayerCopyCurrentItemFn player_copy_current_item{nullptr};
     PlayerSetRateFn player_set_rate{nullptr};
     PlayerGetRateFn player_get_rate{nullptr};
+    PlayerSetVolumeFn player_set_volume{nullptr};
+    PlayerGetVolumeFn player_get_volume{nullptr};
     PlayerCanOverlapBetweenItemsFn player_can_overlap_between_items{nullptr};
     PlayerGetSupportsAdvanceTimeFn player_get_supports_advance_time{nullptr};
     PlayerItemGetAssetFn item_get_asset{nullptr};
@@ -403,6 +407,17 @@ public:
     // Adjusts or queries playback rate on the active queue player via AVCFPlayerSetRate / AVCFPlayerGetRate.
     [[nodiscard]] bool set_player_rate(float rate);
     [[nodiscard]] float get_player_rate() const noexcept;
+
+    // Directly wakes up a silent-start stalled CoreMedia/WMF pipeline inside AMPLibraryAgent.exe:
+    // AVCFPlayerSetRate(0) -> brief flush -> optional seek to seek_target_sec -> AVCFPlayerSetRate(resume_rate)
+    // + volume re-enforcement. Bypasses Windows SMTC seeks ignored by Apple Music 1.1795+.
+    [[nodiscard]] bool wakeup_silent_start(double seek_target_sec = 0.0);
+
+    // Queries or re-enforces Apple Music's in-app AVCFPlayer volume across track/WASAPI transitions
+    // (fixes the Windows Apple Music bug where the next track blasts at 100% ignoring the volume slider).
+    [[nodiscard]] float get_player_volume() const noexcept;
+    [[nodiscard]] bool enforce_player_volume(bool force_nudge = true) noexcept;
+    [[nodiscard]] bool consume_volume_reassert_request() noexcept;
 
     // Reads sub-millisecond CoreMedia playback position, duration, and live rate directly from
     // AVCFPlayerItemGetCurrentTime / AVCFPlayerItemGetDuration / AVCFPlayerGetRate (0 ms UI lag).

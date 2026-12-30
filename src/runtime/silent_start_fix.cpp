@@ -1805,6 +1805,11 @@ struct SilentStartFix::Impl {
 
             const auto now = std::chrono::steady_clock::now();
             if (!is_playing) {
+                // Ignore the brief 90-140 ms pause inside our own SilentStartFix wakeup pulse so we never
+                // reset attempts_on_track or trigger a duplicate track-start loop.
+                if (now < self_seek_ignore_until) {
+                    return;
+                }
                 was_playing = false;
                 tracking_silence = false;
                 fade_in_active = false;
@@ -1861,9 +1866,9 @@ struct SilentStartFix::Impl {
                 } catch (...) {}
             }
 
-            const bool just_started = !was_playing;
-            const bool track_changed = (!display_key.empty() && display_key != last_track_key);
             const bool in_self_seek_window = (now < self_seek_ignore_until);
+            const bool just_started = !was_playing && !in_self_seek_window;
+            const bool track_changed = (!display_key.empty() && display_key != last_track_key);
             const bool jumped_backward = (!in_self_seek_window && (pos_ticks + 2'000'000LL < last_pos_ticks));
             was_playing = true;
             last_pos_ticks = pos_ticks;
@@ -1892,13 +1897,17 @@ struct SilentStartFix::Impl {
             const bool mix_or_fade_active = fade_in_active || (shm.get() && (
                 shm.get()->avcf_overlap_in_progress.load(std::memory_order_acquire) != 0u ||
                 shm.get()->automix_phase.load(std::memory_order_acquire) != 0u));
-            if (!fix_active || mix_or_fade_active || confirmed_audible || attempts_on_track >= 1) {
+            if (!fix_active || mix_or_fade_active || confirmed_audible || attempts_on_track >= 2) {
+                return;
+            }
+            if (attempts_on_track >= 1 &&
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - last_attempt_at).count() < 1100) {
                 return;
             }
 
             const auto since_start_ms =
                 std::chrono::duration_cast<std::chrono::milliseconds>(now - track_started_at).count();
-            if (since_start_ms > 7000) {
+            if (since_start_ms > 12000) {
                 confirmed_audible = true;
                 return;
             }
@@ -1912,10 +1921,29 @@ struct SilentStartFix::Impl {
 
             const bool engine_attached = shm.get() && shm.get()->engine_attached.load(std::memory_order_acquire) != 0;
             const bool wasapi_running = engine_attached && (shm.get()->wasapi_stream_active.load(std::memory_order_acquire) != 0);
-            const bool timeline_moving = (pos_ticks > 1'500'000LL); // > 0.15s
+            const std::uint64_t now_tick_ms = GetTickCount64();
+            const std::uint64_t wasapi_start_ms = engine_attached
+                ? shm.get()->wasapi_start_tick_ms.load(std::memory_order_acquire)
+                : 0u;
+            const bool wasapi_started_recently =
+                wasapi_running && wasapi_start_ms > 0u && now_tick_ms >= wasapi_start_ms &&
+                (now_tick_ms - wasapi_start_ms) >= 300u;
+
+            // Use real-time CoreMedia hardware clock (0 ms lag) alongside Windows SMTC pos_ticks
+            // (SMTC on Apple Music 1.1795+ lags up to 5.5s on cold track starts!).
+            double hw_pos_s = 0.0;
+            double hw_dur_s = 0.0;
+            float hw_rate = 0.0f;
+            const bool hw_clock_moving =
+                engine_attached &&
+                read_live_avcf_clock(shm.get(), hw_pos_s, hw_dur_s, hw_rate) &&
+                hw_rate > 0.01f && hw_pos_s >= 0.15;
+
+            const bool timeline_moving =
+                (pos_ticks > 1'500'000LL) || hw_clock_moving || wasapi_started_recently;
 
             const bool uninitialized_wasapi_bug =
-                engine_attached && !wasapi_running && timeline_moving && (since_start_ms >= 220);
+                engine_attached && !wasapi_running && timeline_moving && (since_start_ms >= 600);
 
             bool stuck_zero_pcm = false;
             if (wasapi_running && timeline_moving) {
@@ -1925,7 +1953,7 @@ struct SilentStartFix::Impl {
                 } else {
                     const auto silent_ms =
                         std::chrono::duration_cast<std::chrono::milliseconds>(now - silent_since).count();
-                    if (silent_ms >= 1150) {
+                    if (silent_ms >= 750) {
                         stuck_zero_pcm = true;
                     }
                 }
@@ -1945,16 +1973,43 @@ struct SilentStartFix::Impl {
             ++attempts_on_track;
             last_attempt_at = now;
             tracking_silence = false;
-            self_seek_ignore_until = now + std::chrono::milliseconds(2200);
+            self_seek_ignore_until = now + std::chrono::milliseconds(2000);
 
             const std::int64_t restore_target = started_from_beginning ? 0LL : start_pos_ticks;
-            static_cast<void>(session.TryChangePlaybackPositionAsync(restore_target + 1'500'000LL).get());
-            std::this_thread::sleep_for(std::chrono::milliseconds(35));
-            const bool ok = session.TryChangePlaybackPositionAsync(restore_target).get();
+            const double restore_target_sec = static_cast<double>(restore_target) / 10'000'000.0;
+
+            bool ok = false;
+            const char* method = "smtc";
+            const bool native_avcf_available =
+                engine_attached && shm.get() &&
+                (shm.get()->avcf_native_overlap_active.load(std::memory_order_acquire) != 0u);
+            if (attempts_on_track == 1 && native_avcf_available) {
+                // Attempt 1: Direct native CoreMedia wakeup inside AMPLibraryAgent.exe
+                // (AVCFPlayerSetRate(0) -> 90ms flush -> AVCFPlayerItemSeekToTime(0) -> AVCFPlayerSetRate(1)).
+                // Works reliably on Apple Music 1.1795+ where SMTC TryChangePlaybackPositionAsync is ignored!
+                shm.get()->pending_seek_target_sec.store(static_cast<float>(restore_target_sec), std::memory_order_release);
+                shm.get()->pending_action_code.store(101u, std::memory_order_release);
+                shm.get()->pending_action_seq.fetch_add(1u, std::memory_order_release);
+                ok = true;
+                method = "avcf-native";
+            } else {
+                // Attempt 2 (or non-AVCF fallback): real SMTC Pause -> Seek(0) -> Play cycle.
+                try {
+                    static_cast<void>(session.TryPauseAsync().get());
+                    std::this_thread::sleep_for(std::chrono::milliseconds(140));
+                    static_cast<void>(session.TryChangePlaybackPositionAsync(restore_target).get());
+                    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                    ok = session.TryPlayAsync().get();
+                } catch (...) {
+                    ok = false;
+                }
+                method = "smtc-pause-play";
+            }
             rescued.fetch_add(1u, std::memory_order_relaxed);
             log(std::string(uninitialized_wasapi_bug ? "Root-cause AUDCLNT_E_NOT_INITIALIZED wakeup at 0:00 on '"
-                                                     : "Long-stall 0:00 wakeup on '") +
-                (display_key.empty() ? "current track" : display_key) + "' (" +
+                                                     : "Fast 0:00 wakeup on '") +
+                (display_key.empty() ? "current track" : display_key) + "' (attempt=" +
+                std::to_string(attempts_on_track) + ", via=" + method + ", " +
                 std::to_string(since_start_ms) + " ms, wasapi_active=" + (wasapi_running ? "1" : "0") +
                 ", " + (ok ? "ok" : "rejected") + ").");
         } catch (...) {

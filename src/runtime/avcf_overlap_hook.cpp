@@ -188,6 +188,9 @@ struct GlobalAvcfState {
     std::atomic<double> last_item_current_sec{0.0};
     std::atomic<double> last_advance_time_sec{0.0};
     std::atomic<float> last_player_rate{0.0f};
+    std::atomic<float> last_player_volume{-1.0f};
+    std::atomic<bool> has_seen_player_volume{false};
+    std::atomic<bool> volume_reassert_pending{false};
     std::atomic<std::uint64_t> hook_event_count{0};
 
     // Native FigPlayerOverlap progress tracking & lifetime protection
@@ -240,6 +243,7 @@ struct GlobalAvcfState {
     std::atomic<void*> orig_item_set_audio_tap{nullptr};
     std::atomic<void*> orig_item_set_forward_end_time{nullptr};
     std::atomic<void*> orig_player_set_rate{nullptr};
+    std::atomic<void*> orig_player_set_volume{nullptr};
 };
 
 // Lazy immortal singleton: avoids AsyncProbeLogger::worker_ join under the Windows loader
@@ -949,6 +953,7 @@ void tap_process_buffers(
     ctx->ever_processed.store(true, std::memory_order_release);
     if (!ctx->logged_first_process) {
         ctx->logged_first_process = true;
+        g_avcf.volume_reassert_pending.store(true, std::memory_order_release);
         try {
             std::ostringstream oss;
             oss << "TAP_FIRST_PROCESS role=" << ctx->role
@@ -1596,6 +1601,7 @@ void finalize_active_overlap(const char* reason) noexcept {
     }
 
     g_avcf.isolated_taps_handling_overlap.store(false, std::memory_order_release);
+    g_avcf.volume_reassert_pending.store(true, std::memory_order_release);
     if (tap_a && g_avcf.syms.cf_release) g_avcf.syms.cf_release(tap_a);
     if (tap_b && g_avcf.syms.cf_release) g_avcf.syms.cf_release(tap_b);
 }
@@ -1749,6 +1755,14 @@ void* hooked_queue_player_create(void* allocator, void* items_cfarray, void* opt
         g_avcf.hook_event_count.fetch_add(1u, std::memory_order_relaxed);
         if (player) {
             set_retained_queue_player(player);
+            if (!g_avcf.has_seen_player_volume.load(std::memory_order_acquire) && g_avcf.syms.player_get_volume) {
+                const float init_vol = g_avcf.syms.player_get_volume(player);
+                if (std::isfinite(init_vol) && init_vol >= 0.0f && init_vol <= 1.0f) {
+                    g_avcf.last_player_volume.store(init_vol, std::memory_order_relaxed);
+                    g_avcf.has_seen_player_volume.store(true, std::memory_order_release);
+                }
+            }
+            g_avcf.volume_reassert_pending.store(true, std::memory_order_release);
         }
 
         std::intptr_t initial_items = 0;
@@ -1791,6 +1805,9 @@ std::int32_t hooked_queue_player_insert_item(void* queue_player, void* item, voi
         }
         const std::uint32_t depth = query_queue_depth(queue_player);
         g_avcf.queue_depth.store(depth, std::memory_order_relaxed);
+        if (depth == 1u) {
+            g_avcf.volume_reassert_pending.store(true, std::memory_order_release);
+        }
         const int can_ov = (depth >= 2u) ? query_can_overlap_pair(queue_player) : -1;
         const int supp_ov = query_supports_overlap(queue_player);
 
@@ -1854,6 +1871,7 @@ void hooked_queue_player_advance_to_next(void* queue_player) {
                 }
             }
         }
+        g_avcf.volume_reassert_pending.store(true, std::memory_order_release);
         const std::uint32_t depth = query_queue_depth(queue_player);
         g_avcf.queue_depth.store(depth, std::memory_order_relaxed);
 
@@ -2250,6 +2268,26 @@ void hooked_player_set_rate(void* player, float rate) {
     }
 }
 
+void hooked_player_set_volume(void* player, float volume) {
+    const auto orig = reinterpret_cast<AvcfResolvedSymbols::PlayerSetVolumeFn>(
+        g_avcf.orig_player_set_volume.load(std::memory_order_acquire));
+    if (orig) {
+        orig(player, volume);
+    }
+
+    if (g_avcf.hook_active.load(std::memory_order_acquire) && std::isfinite(volume)) {
+        const float clamped = std::clamp(volume, 0.0f, 1.0f);
+        g_avcf.last_player_volume.store(clamped, std::memory_order_relaxed);
+        g_avcf.has_seen_player_volume.store(true, std::memory_order_release);
+        g_avcf.hook_event_count.fetch_add(1u, std::memory_order_relaxed);
+
+        std::ostringstream oss;
+        oss << "HOOK AVCFPlayerSetVolume player=" << format_ptr(player)
+            << " vol=" << std::fixed << std::setprecision(4) << clamped;
+        g_avcf.logger.enqueue(oss.str());
+    }
+}
+
 // ============================================================================
 // Dynamic export resolution & x64 PE IAT patching
 // ============================================================================
@@ -2278,6 +2316,10 @@ void resolve_all_symbols(HMODULE avcf_mod, HMODULE cm_mod, HMODULE cf_mod) noexc
         avcf_mod, "AVCFPlayerSetRate");
     s.player_get_rate = resolve_proc<AvcfResolvedSymbols::PlayerGetRateFn>(
         avcf_mod, "AVCFPlayerGetRate");
+    s.player_set_volume = resolve_proc<AvcfResolvedSymbols::PlayerSetVolumeFn>(
+        avcf_mod, "AVCFPlayerSetVolume");
+    s.player_get_volume = resolve_proc<AvcfResolvedSymbols::PlayerGetVolumeFn>(
+        avcf_mod, "AVCFPlayerGetVolume");
     s.player_can_overlap_between_items = resolve_proc<AvcfResolvedSymbols::PlayerCanOverlapBetweenItemsFn>(
         avcf_mod, "AVCFPlayerCanOverlapPlaybackBetweenPlayerItems");
     s.player_get_supports_advance_time = resolve_proc<AvcfResolvedSymbols::PlayerGetSupportsAdvanceTimeFn>(
@@ -2525,6 +2567,9 @@ std::uint32_t patch_main_exe_avcf_iat() {
         {"AVCFPlayerSetRate",
          reinterpret_cast<void*>(&hooked_player_set_rate),
          &g_avcf.orig_player_set_rate},
+        {"AVCFPlayerSetVolume",
+         reinterpret_cast<void*>(&hooked_player_set_volume),
+         &g_avcf.orig_player_set_volume},
     };
 
     std::uint32_t patched = 0u;
@@ -2574,7 +2619,7 @@ void log_symbol_resolution_summary(HMODULE avcf_mod, HMODULE cm_mod, HMODULE cf_
         << " AVFoundationCF=" << format_ptr(avcf_mod)
         << " CoreMedia=" << format_ptr(cm_mod)
         << " CoreFoundation=" << format_ptr(cf_mod)
-        << " patched_iat=" << patched_count << "/8) ===";
+        << " patched_iat=" << patched_count << "/9) ===";
     g_avcf.logger.enqueue(oss.str());
 
     std::ostringstream caps;
@@ -2689,7 +2734,7 @@ bool AvcfOverlapController::install() {
     installed_ = true;
     if (on_log_) {
         on_log_("[AvcfOverlapController] Installed x64 IAT probe (" + std::to_string(patched) +
-                "/8 hooks) -> " + (root / "logs" / "avcf-probe.log").string());
+                "/9 hooks) -> " + (root / "logs" / "avcf-probe.log").string());
     }
     return true;
 }
@@ -3528,6 +3573,147 @@ float AvcfOverlapController::get_player_rate() const noexcept {
     }
     const float rate = g_avcf.syms.player_get_rate(player);
     return std::isfinite(rate) ? rate : 0.0f;
+}
+
+float AvcfOverlapController::get_player_volume() const noexcept {
+    if (!is_installed()) return -1.0f;
+    CfGuard player_guard(copy_active_queue_player_retained());
+    void* player = player_guard.ptr;
+    if (player && g_avcf.syms.player_get_volume) {
+        const float v = g_avcf.syms.player_get_volume(player);
+        if (std::isfinite(v) && v >= 0.0f && v <= 1.0f) {
+            return v;
+        }
+    }
+    return g_avcf.has_seen_player_volume.load(std::memory_order_acquire)
+        ? g_avcf.last_player_volume.load(std::memory_order_relaxed)
+        : -1.0f;
+}
+
+bool AvcfOverlapController::consume_volume_reassert_request() noexcept {
+    return g_avcf.volume_reassert_pending.exchange(false, std::memory_order_acq_rel);
+}
+
+bool AvcfOverlapController::enforce_player_volume(bool force_nudge) noexcept {
+    if (!is_installed()) return false;
+    CfGuard player_guard(copy_active_queue_player_retained());
+    void* player = player_guard.ptr;
+    if (!player) return false;
+
+    AvcfResolvedSymbols::PlayerSetVolumeFn set_fn = g_avcf.syms.player_set_volume;
+    if (!set_fn) {
+        set_fn = reinterpret_cast<AvcfResolvedSymbols::PlayerSetVolumeFn>(
+            g_avcf.orig_player_set_volume.load(std::memory_order_acquire));
+    }
+    if (!set_fn) return false;
+
+    float cur_v = -1.0f;
+    if (g_avcf.syms.player_get_volume) {
+        const float q = g_avcf.syms.player_get_volume(player);
+        if (std::isfinite(q) && q >= 0.0f && q <= 1.0f) {
+            cur_v = q;
+        }
+    }
+
+    const bool have_saved = g_avcf.has_seen_player_volume.load(std::memory_order_acquire);
+    const float saved_v = g_avcf.last_player_volume.load(std::memory_order_relaxed);
+
+    float target_v = cur_v;
+    if (!have_saved && cur_v >= 0.0f) {
+        g_avcf.last_player_volume.store(cur_v, std::memory_order_relaxed);
+        g_avcf.has_seen_player_volume.store(true, std::memory_order_release);
+        target_v = cur_v;
+    } else if (have_saved && saved_v >= 0.0f && saved_v <= 1.0f) {
+        // If Apple Music created a fresh player/sink that defaulted to 1.00 while user had volume < 0.95
+        // (and AVCFPlayerSetVolume was NOT called by the user), restore the user's saved volume!
+        if (cur_v < 0.0f || (saved_v < 0.95f && cur_v > 0.99f)) {
+            target_v = saved_v;
+        } else {
+            target_v = cur_v;
+            g_avcf.last_player_volume.store(cur_v, std::memory_order_relaxed);
+        }
+    }
+
+    if (target_v < 0.0f || target_v > 1.0f) {
+        return false;
+    }
+
+    // Only nudge when user's in-app volume is below unity (< 0.995f); at 100% unity there's nothing to drop.
+    if (target_v >= 0.995f) {
+        return false;
+    }
+
+    if (force_nudge) {
+        // Imperceptible 0.001f cache-bust nudge forces CoreMedia to re-push volume into WMF's audio sink
+        // instead of short-circuiting "vol == cached_vol" while the fresh WMF sink blasts at 100%!
+        const float nudge_v = (target_v >= 0.002f) ? (target_v - 0.001f) : (target_v + 0.001f);
+        set_fn(player, std::clamp(nudge_v, 0.0f, 1.0f));
+    }
+    set_fn(player, target_v);
+
+    try {
+        std::ostringstream oss;
+        oss << "CTRL enforce_player_volume player=" << format_ptr(player)
+            << " cur=" << std::fixed << std::setprecision(4) << cur_v
+            << " target=" << target_v
+            << " nudge=" << (force_nudge ? "1" : "0");
+        g_avcf.logger.enqueue(oss.str());
+    } catch (...) {}
+    return true;
+}
+
+bool AvcfOverlapController::wakeup_silent_start(double seek_target_sec) {
+    if (!is_installed()) return false;
+    if (g_avcf.active_overlap_start_tick_ms.load(std::memory_order_acquire) != 0u) {
+        return false;
+    }
+
+    CfGuard player_guard(copy_active_queue_player_retained());
+    void* player = player_guard.ptr;
+    if (!player) return false;
+
+    AvcfResolvedSymbols::PlayerSetRateFn set_rate_fn = g_avcf.syms.player_set_rate;
+    if (!set_rate_fn) {
+        set_rate_fn = reinterpret_cast<AvcfResolvedSymbols::PlayerSetRateFn>(
+            g_avcf.orig_player_set_rate.load(std::memory_order_acquire));
+    }
+    if (!set_rate_fn) return false;
+
+    float resume_rate = get_player_rate();
+    if (!std::isfinite(resume_rate) || resume_rate < 0.1f || resume_rate > 2.0f) {
+        resume_rate = 1.0f;
+    }
+
+    // Direct CoreMedia pause -> flush -> seek(0) -> resume cycle inside AMPLibraryAgent.exe!
+    // Works reliably on Apple Music 1.1795+ where Windows SMTC TryChangePlaybackPositionAsync is ignored.
+    set_rate_fn(player, 0.0f);
+    std::this_thread::sleep_for(std::chrono::milliseconds(90));
+
+    bool seeked = false;
+    if (std::isfinite(seek_target_sec) && seek_target_sec >= 0.0 && g_avcf.syms.item_seek_to_time_with_tolerance) {
+        CfGuard item_guard(copy_current_item_retained(player));
+        if (item_guard.ptr) {
+            const CMTime target = make_cmtime_seconds(seek_target_sec, 600);
+            const CMTime zero = make_cmtime_seconds(0.0, 600);
+            g_avcf.syms.item_seek_to_time_with_tolerance(item_guard.ptr, target, zero, zero);
+            seeked = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    }
+
+    set_rate_fn(player, resume_rate);
+    g_avcf.last_player_rate.store(resume_rate, std::memory_order_relaxed);
+    static_cast<void>(enforce_player_volume(true));
+
+    try {
+        std::ostringstream oss;
+        oss << "CTRL silent_start_wakeup player=" << format_ptr(player)
+            << " seek=" << std::fixed << std::setprecision(2) << seek_target_sec
+            << "s seeked=" << (seeked ? "1" : "0")
+            << " resume_rate=" << resume_rate;
+        g_avcf.logger.enqueue(oss.str());
+    } catch (...) {}
+    return true;
 }
 
 bool AvcfOverlapController::read_live_playback_clock(

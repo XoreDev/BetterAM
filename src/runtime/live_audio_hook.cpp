@@ -908,6 +908,9 @@ struct GlobalAudioEngineState {
     std::uint64_t last_avcf_hook_events{0};
     std::uint64_t last_up_next_poll_ms{0};
     std::uint64_t last_clock_poll_ms{0};
+    std::uint32_t last_seen_action_seq{0};
+    std::uint64_t last_enforced_wasapi_init_gen{0};
+    std::uint64_t pending_volume_reassert_at_ms{0};
     float cached_avcf_rate{1.0f};
     bool meta_a_populated{false};
     bool meta_b_populated{false};
@@ -2193,6 +2196,8 @@ bool LiveAudioHook::install() {
         g_audio.last_automix_prebloom_gen = shm->automix_prebloom_gen.load(std::memory_order_acquire);
         g_audio.last_automix_trigger_gen = shm->automix_trigger_gen.load(std::memory_order_acquire);
         g_audio.last_automix_track_b_gen = shm->automix_track_b_ready_gen.load(std::memory_order_acquire);
+        g_audio.last_seen_action_seq = shm->pending_action_seq.load(std::memory_order_acquire);
+        g_audio.last_enforced_wasapi_init_gen = shm->wasapi_init_gen.load(std::memory_order_acquire);
         g_audio.last_hint_gen = shm->hint_generation.load(std::memory_order_acquire);
         g_audio.last_avcf_plan_gen = shm->avcf_plan_gen.load(std::memory_order_acquire);
         g_audio.last_avcf_mix_now_gen = shm->avcf_mix_now_gen.load(std::memory_order_acquire);
@@ -2933,6 +2938,35 @@ void LiveAudioHook::sync_avcf_controls(AvcfOverlapController& avcf, bool db_auto
     } else {
         g_audio.cached_avcf_rate = 1.0f;
         shm->applied_playback_rate.store(1.0f, std::memory_order_release);
+    }
+
+    // Handle one-shot direct CoreMedia actions from AppleMusic.exe (code 101 = native Silent-Start Wakeup).
+    const std::uint32_t act_seq = shm->pending_action_seq.load(std::memory_order_acquire);
+    if (act_seq != g_audio.last_seen_action_seq) {
+        g_audio.last_seen_action_seq = act_seq;
+        const std::uint32_t act_code = shm->pending_action_code.load(std::memory_order_acquire);
+        if (act_code == 101u && has_qp) {
+            const float target_s = shm->pending_seek_target_sec.load(std::memory_order_acquire);
+            const double seek_s = (std::isfinite(target_s) && target_s >= 0.0f) ? static_cast<double>(target_s) : 0.0;
+            static_cast<void>(avcf.wakeup_silent_start(seek_s));
+            g_audio.pending_volume_reassert_at_ms = now_ms + 280u;
+        }
+    }
+
+    // Re-enforce Apple Music's in-app AVCFPlayer volume whenever a fresh WASAPI IAudioClient starts
+    // or a track/overlap finishes (fixes Windows Apple Music randomly blasting the next song at 100%).
+    const std::uint64_t cur_init_gen = shm->wasapi_init_gen.load(std::memory_order_acquire);
+    const bool init_changed = (cur_init_gen != g_audio.last_enforced_wasapi_init_gen);
+    if (init_changed) {
+        g_audio.last_enforced_wasapi_init_gen = cur_init_gen;
+    }
+    const bool avcf_vol_req = avcf.consume_volume_reassert_request();
+    if (has_qp && (init_changed || avcf_vol_req)) {
+        static_cast<void>(avcf.enforce_player_volume(true));
+        g_audio.pending_volume_reassert_at_ms = now_ms + 280u;
+    } else if (has_qp && g_audio.pending_volume_reassert_at_ms > 0u && now_ms >= g_audio.pending_volume_reassert_at_ms) {
+        g_audio.pending_volume_reassert_at_ms = 0u;
+        static_cast<void>(avcf.enforce_player_volume(true));
     }
 
     // Event-driven Track A + Up Next (Track B) Apple metadata & Atmos telemetry publish:
